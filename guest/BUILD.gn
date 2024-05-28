@@ -134,6 +134,14 @@ source_set("goldfish_srcs") {
     "//zircon/system/ulib/trace:trace-with-static-engine",
     "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
     "//zircon/system/ulib/zx",
+<<<<<<< HEAD   (30f306a629ff067bf3af18d46b8b73836b4d9980 [cpp][cleanup] Stop using C++14 compat)
+||||||| BASE   (3f7c44472b81ff2105cf856896edd940bcd630bb Add missing header in goldfish_vk_counting_guest.cpp)
+    "//zircon/system/ulib/zxio",
+=======
+    "//zircon/system/ulib/zxio",
+    "//zircon/system/ulib/sysmem-version",
+    "//src/devices/bind/fuchsia.goldfish.platform.sysmem.heap:fuchsia.goldfish.platform.sysmem.heap_cpp",
+>>>>>>> CHANGE (49a05e36fffc682a066f554df1851a45351fb28c [sysmem2] move gfxstream to sysmem2)
   ]
 
   deps = [ ":gfxstream_vk_entrypoints" ]

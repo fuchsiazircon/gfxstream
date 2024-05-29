@@ -1,0 +1,65 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "3f3385cb_cf137831",
+        "filename": "guest/vulkan_enc/ResourceTracker.cpp",
+        "patchSetId": 1
+      },
+      "lineNbr": 1467,
+      "author": {
+        "id": 18051
+      },
+      "writtenOn": "2024-05-29T16:32:01Z",
+      "side": 1,
+      "message": "We should use fuchsia.sysmem.Allocator and ConnectToSysmem2Allocator, because this code is used in a Vulkan ICD that\u0027s loaded into arbitrary processes.",
+      "range": {
+        "startLine": 1467,
+        "startChar": 0,
+        "endLine": 1467,
+        "endChar": 90
+      },
+      "fixSuggestions": [
+        {
+          "fixId": "f6490037_e9d73f14",
+          "description": "prompt_to_edit API",
+          "replacements": [
+            {
+              "path": "guest/vulkan_enc/ResourceTracker.cpp",
+              "range": {
+                "startLine": 1466,
+                "startChar": 0,
+                "endLine": 1468,
+                "endChar": 0
+              },
+              "replacement": "        fidl::ClientEnd\u003cfuchsia_sysmem::Allocator\u003e sysmem_channel{\n            zx::channel(GetConnectToServiceFunction()(\"/svc/fuchsia.sysmem.Allocator\"))};\n"
+            },
+            {
+              "path": "guest/vulkan_enc/ResourceTracker.cpp",
+              "range": {
+                "startLine": 1472,
+                "startChar": 0,
+                "endLine": 1473,
+                "endChar": 0
+              },
+              "replacement": "            fidl::SyncClient\u003cfuchsia_sysmem::Allocator\u003e(std::move(sysmem_channel));\n"
+            },
+            {
+              "path": "guest/vulkan_enc/ResourceTracker.cpp",
+              "range": {
+                "startLine": 1479,
+                "startChar": 0,
+                "endLine": 1481,
+                "endChar": 0
+              },
+              "replacement": "                               nullptr);\n        fuchsia_sysmem::AllocatorSetDebugClientInfoRequest set_debug_request;\n"
+            }
+          ]
+        }
+      ],
+      "revId": "70f6373b80a94e4603207d44a98e87864fe41208",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    }
+  ]
+}

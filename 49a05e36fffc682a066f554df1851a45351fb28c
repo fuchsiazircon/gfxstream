@@ -1,0 +1,27 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "4fc9ed97_e61b00e5",
+        "filename": "guest/vulkan_enc/ResourceTracker.cpp",
+        "patchSetId": 2
+      },
+      "lineNbr": 1495,
+      "author": {
+        "id": 20530
+      },
+      "writtenOn": "2024-05-30T07:06:36Z",
+      "side": 1,
+      "message": "This abort() is new vs. main; would ZX_ASSERT() in fidl::WireSyncClient() constructor if we didn\u0027t abort() here (at main).",
+      "range": {
+        "startLine": 1495,
+        "startChar": 16,
+        "endLine": 1495,
+        "endChar": 21
+      },
+      "revId": "49a05e36fffc682a066f554df1851a45351fb28c",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    }
+  ]
+}

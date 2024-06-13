@@ -1815,6 +1815,8 @@ void transform_fromhost_VkDeviceImageMemoryRequirements(
     VkDecoderGlobalState* resourceTracker, VkDeviceImageMemoryRequirements* toTransform);
 
 #endif
+#ifdef VK_KHR_surface
+#endif
 #ifdef VK_KHR_swapchain
 void transform_tohost_VkSwapchainCreateInfoKHR(VkDecoderGlobalState* resourceTracker,
                                                VkSwapchainCreateInfoKHR* toTransform);
@@ -1864,6 +1866,12 @@ void transform_tohost_VkDeviceGroupSwapchainCreateInfoKHR(
 void transform_fromhost_VkDeviceGroupSwapchainCreateInfoKHR(
     VkDecoderGlobalState* resourceTracker, VkDeviceGroupSwapchainCreateInfoKHR* toTransform);
 
+#endif
+#ifdef VK_KHR_xcb_surface
+#endif
+#ifdef VK_KHR_android_surface
+#endif
+#ifdef VK_KHR_win32_surface
 #endif
 #ifdef VK_KHR_dynamic_rendering
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkRenderingInfo, transform_tohost_VkRenderingInfoKHR)
@@ -1984,6 +1992,8 @@ DEFINE_ALIAS_FUNCTION(transform_fromhost_VkPhysicalDeviceSparseImageFormatInfo2,
                       transform_fromhost_VkPhysicalDeviceSparseImageFormatInfo2KHR)
 
 #endif
+#ifdef VK_KHR_maintenance1
+#endif
 #ifdef VK_KHR_external_memory_capabilities
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkExternalMemoryProperties,
                       transform_tohost_VkExternalMemoryPropertiesKHR)
@@ -2042,6 +2052,10 @@ DEFINE_ALIAS_FUNCTION(transform_fromhost_VkExportMemoryAllocateInfo,
                       transform_fromhost_VkExportMemoryAllocateInfoKHR)
 
 #endif
+#ifdef VK_KHR_external_memory_win32
+#endif
+#ifdef VK_KHR_external_memory_fd
+#endif
 #ifdef VK_KHR_external_semaphore_capabilities
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkPhysicalDeviceExternalSemaphoreInfo,
                       transform_tohost_VkPhysicalDeviceExternalSemaphoreInfoKHR)
@@ -2063,6 +2077,8 @@ DEFINE_ALIAS_FUNCTION(transform_tohost_VkExportSemaphoreCreateInfo,
 DEFINE_ALIAS_FUNCTION(transform_fromhost_VkExportSemaphoreCreateInfo,
                       transform_fromhost_VkExportSemaphoreCreateInfoKHR)
 
+#endif
+#ifdef VK_KHR_external_semaphore_win32
 #endif
 #ifdef VK_KHR_external_semaphore_fd
 void transform_tohost_VkImportSemaphoreFdInfoKHR(VkDecoderGlobalState* resourceTracker,
@@ -2274,6 +2290,8 @@ DEFINE_ALIAS_FUNCTION(transform_tohost_VkMemoryDedicatedAllocateInfo,
 DEFINE_ALIAS_FUNCTION(transform_fromhost_VkMemoryDedicatedAllocateInfo,
                       transform_fromhost_VkMemoryDedicatedAllocateInfoKHR)
 
+#endif
+#ifdef VK_KHR_storage_buffer_storage_class
 #endif
 #ifdef VK_KHR_get_memory_requirements2
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkBufferMemoryRequirementsInfo2,
@@ -2499,13 +2517,7 @@ DEFINE_ALIAS_FUNCTION(transform_fromhost_VkPhysicalDeviceShaderIntegerDotProduct
                       transform_fromhost_VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR)
 
 #endif
-#ifdef VK_KHR_pipeline_library
-void transform_tohost_VkPipelineLibraryCreateInfoKHR(VkDecoderGlobalState* resourceTracker,
-                                                     VkPipelineLibraryCreateInfoKHR* toTransform);
-
-void transform_fromhost_VkPipelineLibraryCreateInfoKHR(VkDecoderGlobalState* resourceTracker,
-                                                       VkPipelineLibraryCreateInfoKHR* toTransform);
-
+#ifdef VK_KHR_shader_non_semantic_info
 #endif
 #ifdef VK_KHR_synchronization2
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkMemoryBarrier2, transform_tohost_VkMemoryBarrier2KHR)
@@ -2734,14 +2746,6 @@ void transform_fromhost_VkPhysicalDevicePresentationPropertiesANDROID(
     VkPhysicalDevicePresentationPropertiesANDROID* toTransform);
 
 #endif
-#ifdef VK_EXT_debug_report
-void transform_tohost_VkDebugReportCallbackCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkDebugReportCallbackCreateInfoEXT* toTransform);
-
-void transform_fromhost_VkDebugReportCallbackCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkDebugReportCallbackCreateInfoEXT* toTransform);
-
-#endif
 #ifdef VK_EXT_transform_feedback
 void transform_tohost_VkPhysicalDeviceTransformFeedbackFeaturesEXT(
     VkDecoderGlobalState* resourceTracker,
@@ -2768,6 +2772,8 @@ void transform_fromhost_VkPipelineRasterizationStateStreamCreateInfoEXT(
     VkPipelineRasterizationStateStreamCreateInfoEXT* toTransform);
 
 #endif
+#ifdef VK_AMD_gpu_shader_half_float
+#endif
 #ifdef VK_EXT_texture_compression_astc_hdr
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkPhysicalDeviceTextureCompressionASTCHDRFeatures,
                       transform_tohost_VkPhysicalDeviceTextureCompressionASTCHDRFeaturesEXT)
@@ -2791,6 +2797,12 @@ void transform_fromhost_VkPipelineRasterizationDepthClipStateCreateInfoEXT(
     VkDecoderGlobalState* resourceTracker,
     VkPipelineRasterizationDepthClipStateCreateInfoEXT* toTransform);
 
+#endif
+#ifdef VK_EXT_swapchain_colorspace
+#endif
+#ifdef VK_MVK_moltenvk
+#endif
+#ifdef VK_EXT_queue_family_foreign
 #endif
 #ifdef VK_EXT_debug_utils
 void transform_tohost_VkDebugUtilsLabelEXT(VkDecoderGlobalState* resourceTracker,
@@ -2824,6 +2836,8 @@ void transform_fromhost_VkDebugUtilsObjectTagInfoEXT(VkDecoderGlobalState* resou
                                                      VkDebugUtilsObjectTagInfoEXT* toTransform);
 
 #endif
+#ifdef VK_ANDROID_external_memory_android_hardware_buffer
+#endif
 #ifdef VK_EXT_inline_uniform_block
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkPhysicalDeviceInlineUniformBlockFeatures,
                       transform_tohost_VkPhysicalDeviceInlineUniformBlockFeaturesEXT)
@@ -2850,81 +2864,7 @@ DEFINE_ALIAS_FUNCTION(transform_fromhost_VkDescriptorPoolInlineUniformBlockCreat
                       transform_fromhost_VkDescriptorPoolInlineUniformBlockCreateInfoEXT)
 
 #endif
-#ifdef VK_EXT_image_drm_format_modifier
-void transform_tohost_VkDrmFormatModifierPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierPropertiesEXT* toTransform);
-
-void transform_fromhost_VkDrmFormatModifierPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierPropertiesEXT* toTransform);
-
-void transform_tohost_VkDrmFormatModifierPropertiesListEXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierPropertiesListEXT* toTransform);
-
-void transform_fromhost_VkDrmFormatModifierPropertiesListEXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierPropertiesListEXT* toTransform);
-
-void transform_tohost_VkPhysicalDeviceImageDrmFormatModifierInfoEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceImageDrmFormatModifierInfoEXT* toTransform);
-
-void transform_fromhost_VkPhysicalDeviceImageDrmFormatModifierInfoEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceImageDrmFormatModifierInfoEXT* toTransform);
-
-void transform_tohost_VkImageDrmFormatModifierListCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkImageDrmFormatModifierListCreateInfoEXT* toTransform);
-
-void transform_fromhost_VkImageDrmFormatModifierListCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkImageDrmFormatModifierListCreateInfoEXT* toTransform);
-
-void transform_tohost_VkImageDrmFormatModifierExplicitCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkImageDrmFormatModifierExplicitCreateInfoEXT* toTransform);
-
-void transform_fromhost_VkImageDrmFormatModifierExplicitCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkImageDrmFormatModifierExplicitCreateInfoEXT* toTransform);
-
-void transform_tohost_VkImageDrmFormatModifierPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker, VkImageDrmFormatModifierPropertiesEXT* toTransform);
-
-void transform_fromhost_VkImageDrmFormatModifierPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker, VkImageDrmFormatModifierPropertiesEXT* toTransform);
-
-void transform_tohost_VkDrmFormatModifierProperties2EXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierProperties2EXT* toTransform);
-
-void transform_fromhost_VkDrmFormatModifierProperties2EXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierProperties2EXT* toTransform);
-
-void transform_tohost_VkDrmFormatModifierPropertiesList2EXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierPropertiesList2EXT* toTransform);
-
-void transform_fromhost_VkDrmFormatModifierPropertiesList2EXT(
-    VkDecoderGlobalState* resourceTracker, VkDrmFormatModifierPropertiesList2EXT* toTransform);
-
-#endif
-#ifdef VK_EXT_external_memory_host
-void transform_tohost_VkImportMemoryHostPointerInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkImportMemoryHostPointerInfoEXT* toTransform);
-
-void transform_fromhost_VkImportMemoryHostPointerInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkImportMemoryHostPointerInfoEXT* toTransform);
-
-void transform_tohost_VkMemoryHostPointerPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker, VkMemoryHostPointerPropertiesEXT* toTransform);
-
-void transform_fromhost_VkMemoryHostPointerPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker, VkMemoryHostPointerPropertiesEXT* toTransform);
-
-void transform_tohost_VkPhysicalDeviceExternalMemoryHostPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceExternalMemoryHostPropertiesEXT* toTransform);
-
-void transform_fromhost_VkPhysicalDeviceExternalMemoryHostPropertiesEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceExternalMemoryHostPropertiesEXT* toTransform);
-
+#ifdef VK_EXT_shader_stencil_export
 #endif
 #ifdef VK_EXT_vertex_attribute_divisor
 void transform_tohost_VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT(
@@ -2971,6 +2911,10 @@ DEFINE_ALIAS_FUNCTION(transform_tohost_VkPipelineCreationFeedback,
 DEFINE_ALIAS_FUNCTION(transform_fromhost_VkPipelineCreationFeedback,
                       transform_fromhost_VkPipelineCreationFeedbackEXT)
 
+#endif
+#ifdef VK_NV_shader_subgroup_partitioned
+#endif
+#ifdef VK_EXT_metal_surface
 #endif
 #ifdef VK_EXT_fragment_density_map
 void transform_tohost_VkPhysicalDeviceFragmentDensityMapFeaturesEXT(
@@ -3336,6 +3280,8 @@ DEFINE_ALIAS_FUNCTION(transform_fromhost_VkPhysicalDevicePipelineCreationCacheCo
                       transform_fromhost_VkPhysicalDevicePipelineCreationCacheControlFeaturesEXT)
 
 #endif
+#ifdef VK_EXT_metal_objects
+#endif
 #ifdef VK_EXT_graphics_pipeline_library
 void transform_tohost_VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT(
     VkDecoderGlobalState* resourceTracker,
@@ -3428,22 +3374,6 @@ void transform_fromhost_VkPhysicalDeviceExtendedDynamicState2FeaturesEXT(
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT* toTransform);
 
 #endif
-#ifdef VK_EXT_color_write_enable
-void transform_tohost_VkPhysicalDeviceColorWriteEnableFeaturesEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceColorWriteEnableFeaturesEXT* toTransform);
-
-void transform_fromhost_VkPhysicalDeviceColorWriteEnableFeaturesEXT(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceColorWriteEnableFeaturesEXT* toTransform);
-
-void transform_tohost_VkPipelineColorWriteCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkPipelineColorWriteCreateInfoEXT* toTransform);
-
-void transform_fromhost_VkPipelineColorWriteCreateInfoEXT(
-    VkDecoderGlobalState* resourceTracker, VkPipelineColorWriteCreateInfoEXT* toTransform);
-
-#endif
 #ifdef VK_GOOGLE_gfxstream
 void transform_tohost_VkImportColorBufferGOOGLE(VkDecoderGlobalState* resourceTracker,
                                                 VkImportColorBufferGOOGLE* toTransform);
@@ -3464,6 +3394,8 @@ void transform_fromhost_VkCreateBlobGOOGLE(VkDecoderGlobalState* resourceTracker
                                            VkCreateBlobGOOGLE* toTransform);
 
 #endif
+#ifdef VK_EXT_load_store_op_none
+#endif
 #ifdef VK_EXT_image_compression_control_swapchain
 void transform_tohost_VkPhysicalDeviceImageCompressionControlSwapchainFeaturesEXT(
     VkDecoderGlobalState* resourceTracker,
@@ -3474,53 +3406,8 @@ void transform_fromhost_VkPhysicalDeviceImageCompressionControlSwapchainFeatures
     VkPhysicalDeviceImageCompressionControlSwapchainFeaturesEXT* toTransform);
 
 #endif
-#ifdef VK_KHR_ray_tracing_pipeline
-void transform_tohost_VkRayTracingShaderGroupCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkRayTracingShaderGroupCreateInfoKHR* toTransform);
-
-void transform_fromhost_VkRayTracingShaderGroupCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkRayTracingShaderGroupCreateInfoKHR* toTransform);
-
-void transform_tohost_VkRayTracingPipelineInterfaceCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkRayTracingPipelineInterfaceCreateInfoKHR* toTransform);
-
-void transform_fromhost_VkRayTracingPipelineInterfaceCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkRayTracingPipelineInterfaceCreateInfoKHR* toTransform);
-
-void transform_tohost_VkRayTracingPipelineCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkRayTracingPipelineCreateInfoKHR* toTransform);
-
-void transform_fromhost_VkRayTracingPipelineCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkRayTracingPipelineCreateInfoKHR* toTransform);
-
-void transform_tohost_VkPhysicalDeviceRayTracingPipelineFeaturesKHR(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceRayTracingPipelineFeaturesKHR* toTransform);
-
-void transform_fromhost_VkPhysicalDeviceRayTracingPipelineFeaturesKHR(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceRayTracingPipelineFeaturesKHR* toTransform);
-
-void transform_tohost_VkPhysicalDeviceRayTracingPipelinePropertiesKHR(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceRayTracingPipelinePropertiesKHR* toTransform);
-
-void transform_fromhost_VkPhysicalDeviceRayTracingPipelinePropertiesKHR(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceRayTracingPipelinePropertiesKHR* toTransform);
-
-void transform_tohost_VkStridedDeviceAddressRegionKHR(VkDecoderGlobalState* resourceTracker,
-                                                      VkStridedDeviceAddressRegionKHR* toTransform);
-
-void transform_fromhost_VkStridedDeviceAddressRegionKHR(
-    VkDecoderGlobalState* resourceTracker, VkStridedDeviceAddressRegionKHR* toTransform);
-
-void transform_tohost_VkTraceRaysIndirectCommandKHR(VkDecoderGlobalState* resourceTracker,
-                                                    VkTraceRaysIndirectCommandKHR* toTransform);
-
-void transform_fromhost_VkTraceRaysIndirectCommandKHR(VkDecoderGlobalState* resourceTracker,
-                                                      VkTraceRaysIndirectCommandKHR* toTransform);
-
+#ifdef VK_QNX_external_memory_screen_buffer
 #endif
+
 }  // namespace vk
 }  // namespace gfxstream

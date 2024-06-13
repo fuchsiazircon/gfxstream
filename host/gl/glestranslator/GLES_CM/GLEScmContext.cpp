@@ -39,10 +39,10 @@ void GLEScmContext::setMaxGlesVersion(GLESVersion version) {
     s_maxGlesVersion = version;
 }
 
-void GLEScmContext::init(bool nativeTextureDecompressionEnabled, bool programBinaryLinkStatusEnabled) {
+void GLEScmContext::init(bool nativeTextureDecompressionEnabled) {
     android::base::AutoLock mutex(s_lock);
     if(!m_initialized) {
-        GLEScontext::init(nativeTextureDecompressionEnabled, programBinaryLinkStatusEnabled);
+        GLEScontext::init(nativeTextureDecompressionEnabled);
 
         addVertexArrayObject(0);
         setVertexArrayObject(0);

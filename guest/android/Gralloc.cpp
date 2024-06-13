@@ -24,10 +24,11 @@
 
 namespace gfxstream {
 
-Gralloc* createPlatformGralloc(int32_t descriptor) {
+Gralloc* createPlatformGralloc(int deviceFd) {
     const std::string value = android::base::GetProperty("ro.hardware.gralloc", "");
     if (value == "minigbm") {
-        auto gralloc = new MinigbmGralloc(descriptor);
+        auto gralloc = new MinigbmGralloc();
+        gralloc->setFd(deviceFd);
         return gralloc;
     }
     return new GoldfishGralloc();

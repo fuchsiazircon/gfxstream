@@ -24,7 +24,7 @@ class GfxstreamEnd2EndVkSnapshotBasicTest : public GfxstreamEnd2EndTest {};
 
 TEST_P(GfxstreamEnd2EndVkSnapshotBasicTest, BasicSaveLoad) {
     auto [instance, physicalDevice, device, queue, queueFamilyIndex] =
-        GFXSTREAM_ASSERT(SetUpTypicalVkTestEnvironment());
+        VK_ASSERT(SetUpTypicalVkTestEnvironment());
     SnapshotSaveAndLoad();
 }
 

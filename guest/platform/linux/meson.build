@@ -1,17 +1,18 @@
 # Copyright 2022 Android Open Source Project
 # SPDX-License-Identifier: MIT
 
-files_libplatform_virtgpu_linux = files(
+files_lib_platform = files(
+  '../VirtGpu.cpp',
   'LinuxVirtGpuDevice.cpp',
   'LinuxVirtGpuBlobMapping.cpp',
   'LinuxVirtGpuBlob.cpp',
   'LinuxSync.cpp',
 )
 
-libplatform_virtgpu_linux = static_library(
-   'platform_virtgpu_linux',
-   files_libplatform_virtgpu_linux,
+lib_platform = static_library(
+   'platform',
+   files_lib_platform,
    cpp_args: gfxstream_guest_args,
-   include_directories: [inc_platform_virtgpu, inc_src, inc_include],
+   include_directories: [inc_platform, inc_android_compat],
    dependencies: drm_dep,
 )

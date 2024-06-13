@@ -122,8 +122,6 @@ HANDWRITTEN_ENTRY_POINTS = [
     "vkResetCommandPool",
     "vkFreeCommandBuffers",
     "vkResetCommandPool",
-    # Transform feedback
-    "vkCmdBeginTransformFeedbackEXT",
     # Special cases to handle struct translations in the pNext chain
     # TODO: Make a codegen module (use deepcopy as reference) to make this more robust
     "vkAllocateMemory",
@@ -394,7 +392,8 @@ class VulkanFuncTable(VulkanWrapperGenerator):
                         cgen.stmt("%s = %s.size()" % (countParamName, nestedOutName))
                     else:
                         # Standard translation
-                        cgen.stmt("%s.resize(%s)" % (nestedOutName, countParamName))
+                        cgen.stmt("%s.reserve(%s)" % (nestedOutName, countParamName))
+                        cgen.stmt("memset(&%s[0], 0, sizeof(%s) * %s)" % (nestedOutName, member.typeName, countParamName))
                         if not nextLoopVar:
                             nextLoopVar = getNextLoopVar()
                         internalArray = genInternalArray(member, countParamName, nestedOutName, inArrayName, nextLoopVar)
@@ -518,7 +517,7 @@ class VulkanFuncTable(VulkanWrapperGenerator):
                 cgen.stmt("return %s" % api.getRetVarExpr())
 
         def genGfxstreamEntry(declareResources=True):
-            cgen.stmt("MESA_TRACE_SCOPE(\"%s\")" % api.name)
+            cgen.stmt("AEMU_SCOPED_TRACE(\"%s\")" % api.name)
             # declare returnVar
             retTypeName = api.getRetTypeExpr()
             retVar = api.getRetVarExpr()

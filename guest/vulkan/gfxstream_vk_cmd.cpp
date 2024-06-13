@@ -15,12 +15,11 @@
 #include "ResourceTracker.h"
 #include "VkEncoder.h"
 #include "gfxstream_vk_private.h"
-#include "util/perf/cpu_trace.h"
 
 VkResult gfxstream_vk_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo,
                                         const VkAllocationCallbacks* pAllocator,
                                         VkCommandPool* pCommandPool) {
-    MESA_TRACE_SCOPE("vkCreateCommandPool");
+    AEMU_SCOPED_TRACE("vkCreateCommandPool");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     VkResult result = (VkResult)0;
     struct gfxstream_vk_command_pool* gfxstream_pCommandPool =
@@ -44,7 +43,7 @@ VkResult gfxstream_vk_CreateCommandPool(VkDevice device, const VkCommandPoolCrea
 
 void gfxstream_vk_DestroyCommandPool(VkDevice device, VkCommandPool commandPool,
                                      const VkAllocationCallbacks* pAllocator) {
-    MESA_TRACE_SCOPE("vkDestroyCommandPool");
+    AEMU_SCOPED_TRACE("vkDestroyCommandPool");
     if (VK_NULL_HANDLE == commandPool) {
         return;
     }
@@ -62,7 +61,7 @@ void gfxstream_vk_DestroyCommandPool(VkDevice device, VkCommandPool commandPool,
 
 VkResult gfxstream_vk_ResetCommandPool(VkDevice device, VkCommandPool commandPool,
                                        VkCommandPoolResetFlags flags) {
-    MESA_TRACE_SCOPE("vkResetCommandPool");
+    AEMU_SCOPED_TRACE("vkResetCommandPool");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     VK_FROM_HANDLE(gfxstream_vk_command_pool, gfxstream_commandPool, commandPool);
     VkResult vkResetCommandPool_VkResult_return = (VkResult)0;
@@ -79,8 +78,7 @@ VkResult gfxstream_vk_ResetCommandPool(VkDevice device, VkCommandPool commandPoo
     return vkResetCommandPool_VkResult_return;
 }
 
-static VkResult vk_command_buffer_createOp(struct vk_command_pool*, VkCommandBufferLevel,
-                                           struct vk_command_buffer**);
+static VkResult vk_command_buffer_createOp(struct vk_command_pool*, struct vk_command_buffer**);
 static void vk_command_buffer_resetOp(struct vk_command_buffer*, VkCommandBufferResetFlags);
 static void vk_command_buffer_destroyOp(struct vk_command_buffer*);
 
@@ -89,7 +87,7 @@ static vk_command_buffer_ops gfxstream_vk_commandBufferOps = {
     .reset = vk_command_buffer_resetOp,
     .destroy = vk_command_buffer_destroyOp};
 
-VkResult vk_command_buffer_createOp(struct vk_command_pool* commandPool, VkCommandBufferLevel level,
+VkResult vk_command_buffer_createOp(struct vk_command_pool* commandPool,
                                     struct vk_command_buffer** pCommandBuffer) {
     VkResult result = VK_SUCCESS;
     struct gfxstream_vk_command_buffer* gfxstream_commandBuffer =
@@ -123,19 +121,15 @@ void vk_command_buffer_destroyOp(struct vk_command_buffer* commandBuffer) {
 VkResult gfxstream_vk_AllocateCommandBuffers(VkDevice device,
                                              const VkCommandBufferAllocateInfo* pAllocateInfo,
                                              VkCommandBuffer* pCommandBuffers) {
-    MESA_TRACE_SCOPE("vkAllocateCommandBuffers");
+    AEMU_SCOPED_TRACE("vkAllocateCommandBuffers");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     VK_FROM_HANDLE(gfxstream_vk_command_pool, gfxstream_commandPool, pAllocateInfo->commandPool);
     VkResult result = (VkResult)0;
-    for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; i++) {
-        pCommandBuffers[i] = VK_NULL_HANDLE;
-    }
     std::vector<gfxstream_vk_command_buffer*> gfxstream_commandBuffers(
         pAllocateInfo->commandBufferCount);
     for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; i++) {
-        result =
-            vk_command_buffer_createOp(&gfxstream_commandPool->vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                       (vk_command_buffer**)&gfxstream_commandBuffers[i]);
+        result = vk_command_buffer_createOp(&gfxstream_commandPool->vk,
+                                            (vk_command_buffer**)&gfxstream_commandBuffers[i]);
         if (VK_SUCCESS == result) {
             gfxstream_commandBuffers[i]->vk.level = pAllocateInfo->level;
         } else {
@@ -171,52 +165,24 @@ VkResult gfxstream_vk_AllocateCommandBuffers(VkDevice device,
 void gfxstream_vk_FreeCommandBuffers(VkDevice device, VkCommandPool commandPool,
                                      uint32_t commandBufferCount,
                                      const VkCommandBuffer* pCommandBuffers) {
-    MESA_TRACE_SCOPE("vkFreeCommandBuffers");
+    AEMU_SCOPED_TRACE("vkFreeCommandBuffers");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     VK_FROM_HANDLE(gfxstream_vk_command_pool, gfxstream_commandPool, commandPool);
     {
         // Set up internal commandBuffer array for gfxstream-internal call
-        std::vector<VkCommandBuffer> internal_objects;
-        internal_objects.reserve(commandBufferCount);
+        std::vector<VkCommandBuffer> internal_objects(commandBufferCount);
         for (uint32_t i = 0; i < commandBufferCount; i++) {
             VK_FROM_HANDLE(gfxstream_vk_command_buffer, gfxstream_commandBuffer,
                            pCommandBuffers[i]);
-            if (gfxstream_commandBuffer) {
-                internal_objects.push_back(gfxstream_commandBuffer->internal_object);
-            }
+            internal_objects[i] = gfxstream_commandBuffer->internal_object;
         }
         auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
         vkEnc->vkFreeCommandBuffers(gfxstream_device->internal_object,
-                                    gfxstream_commandPool->internal_object,
-                                    internal_objects.size(),
+                                    gfxstream_commandPool->internal_object, commandBufferCount,
                                     internal_objects.data(), true /* do lock */);
     }
     for (uint32_t i = 0; i < commandBufferCount; i++) {
         VK_FROM_HANDLE(gfxstream_vk_command_buffer, gfxstream_commandBuffer, pCommandBuffers[i]);
-        if (gfxstream_commandBuffer) {
-            vk_command_buffer_destroyOp(&gfxstream_commandBuffer->vk);
-        }
+        vk_command_buffer_destroyOp(&gfxstream_commandBuffer->vk);
     }
-}
-
-void gfxstream_vk_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
-                                               uint32_t firstCounterBuffer,
-                                               uint32_t counterBufferCount,
-                                               const VkBuffer* pCounterBuffers,
-                                               const VkDeviceSize* pCounterBufferOffsets) {
-    MESA_TRACE_SCOPE("vkCmdBeginTransformFeedbackEXT");
-    VK_FROM_HANDLE(gfxstream_vk_command_buffer, gfxstream_commandBuffer, commandBuffer);
-    auto vkEnc = gfxstream::vk::ResourceTracker::getCommandBufferEncoder(
-        gfxstream_commandBuffer->internal_object);
-    std::vector<VkBuffer> internal_pCounterBuffers(counterBufferCount);
-    for (uint32_t i = 0; i < counterBufferCount; ++i) {
-        if (pCounterBuffers && pCounterBuffers[i]) {
-            VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_pCounterBuffers, pCounterBuffers[i]);
-            internal_pCounterBuffers[i] = gfxstream_pCounterBuffers->internal_object;
-        }
-    }
-    vkEnc->vkCmdBeginTransformFeedbackEXT(gfxstream_commandBuffer->internal_object,
-                                          firstCounterBuffer, counterBufferCount,
-                                          pCounterBuffers ? internal_pCounterBuffers.data() : NULL,
-                                          pCounterBufferOffsets, true /* do lock */);
 }

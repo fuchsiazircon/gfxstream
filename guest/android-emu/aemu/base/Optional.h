@@ -20,7 +20,6 @@
 
 #include <cassert>
 #include <initializer_list>
-#include <new>
 #include <type_traits>
 #include <utility>
 

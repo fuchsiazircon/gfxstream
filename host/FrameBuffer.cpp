@@ -316,27 +316,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     vk::VulkanDispatch* vkDispatch = nullptr;
     if (fb->m_features.Vulkan.enabled) {
         vkDispatch = vk::vkDispatch(false /* not for testing */);
-
-        gfxstream::host::BackendCallbacks callbacks{
-            .registerProcessCleanupCallback =
-                [fb = fb.get()](void* key, std::function<void()> callback) {
-                    fb->registerProcessCleanupCallback(key, callback);
-                },
-            .unregisterProcessCleanupCallback =
-                [fb = fb.get()](void* key) { fb->unregisterProcessCleanupCallback(key); },
-            .invalidateColorBuffer =
-                [fb = fb.get()](uint32_t colorBufferHandle) {
-                    fb->invalidateColorBufferForVk(colorBufferHandle);
-                },
-            .flushColorBuffer =
-                [fb = fb.get()](uint32_t colorBufferHandle) {
-                    fb->flushColorBufferFromVk(colorBufferHandle);
-                },
-            .flushColorBufferFromBytes =
-                [fb = fb.get()](uint32_t colorBufferHandle, const void* bytes, size_t bytesSize) {
-                    fb->flushColorBufferFromVkBytes(colorBufferHandle, bytes, bytesSize);
-                }};
-        vkEmu = vk::createGlobalVkEmulation(vkDispatch, callbacks, fb->m_features);
+        vkEmu = vk::createGlobalVkEmulation(vkDispatch, fb->m_features);
         if (!vkEmu) {
             ERR("Failed to initialize global Vulkan emulation. Disable the Vulkan support.");
         }
@@ -347,7 +327,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
         if (fb->m_features.VulkanNativeSwapchain.enabled) {
             fb->m_vkInstance = vkEmu->instance;
         }
-        if (vkEmu->instanceSupportsPhysicalDeviceIDProperties) {
+        if (vkEmu->deviceInfo.supportsIdProperties) {
             GL_LOG("Supports id properties, got a vulkan device UUID");
             fprintf(stderr, "%s: Supports id properties, got a vulkan device UUID\n", __func__);
             memcpy(fb->m_vulkanUUID.data(), vkEmu->deviceInfo.idProps.deviceUUID, VK_UUID_SIZE);
@@ -359,7 +339,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     // Do not initialize GL emulation if the guest is using ANGLE.
-    if (!fb->m_features.GuestVulkanOnly.enabled) {
+    if (!fb->m_features.GuestUsesAngle.enabled) {
         fb->m_emulationGl = EmulationGl::create(width, height, fb->m_features, useSubWindow, egl2egl);
         if (!fb->m_emulationGl) {
             ERR("Failed to initialize GL emulation.");
@@ -368,7 +348,9 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     }
 #endif
 
-    fb->m_useVulkanComposition = fb->m_features.GuestVulkanOnly.enabled ||
+    fb->m_guestUsesAngle = fb->m_features.GuestUsesAngle.enabled;
+
+    fb->m_useVulkanComposition = fb->m_features.GuestUsesAngle.enabled ||
                                  fb->m_features.VulkanNativeSwapchain.enabled;
 
     std::unique_ptr<VkEmulationFeatures> vkEmulationFeatures =
@@ -387,7 +369,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
             .astcLdrEmulationMode = AstcEmulationMode::Gpu,
             .enableEtc2Emulation = true,
             .enableYcbcrEmulation = false,
-            .guestVulkanOnly = fb->m_features.GuestVulkanOnly.enabled,
+            .guestUsesAngle = fb->m_guestUsesAngle,
             .useDedicatedAllocations = false,  // Set later.
         });
 
@@ -396,7 +378,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     // current-context when asked for them.
     //
     bool useVulkanGraphicsDiagInfo =
-        vkEmu && fb->m_features.VulkanNativeSwapchain.enabled && fb->m_features.GuestVulkanOnly.enabled;
+        vkEmu && fb->m_features.VulkanNativeSwapchain.enabled && fb->m_guestUsesAngle;
 
     if (useVulkanGraphicsDiagInfo) {
         fb->m_graphicsAdapterVendor = vkEmu->deviceInfo.driverVendor;
@@ -456,7 +438,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     bool vulkanInteropSupported = true;
     // First, if the VkEmulation instance doesn't support ext memory capabilities,
     // it won't support uuids.
-    if (!vkEmu || !vkEmu->instanceSupportsPhysicalDeviceIDProperties) {
+    if (!vkEmu || !vkEmu->deviceInfo.supportsIdProperties) {
         vulkanInteropSupported = false;
     }
     if (!fb->m_emulationGl) {
@@ -1147,17 +1129,6 @@ HandleType FrameBuffer::genHandle_locked() {
     return id;
 }
 
-bool FrameBuffer::isFormatSupported(GLenum format) {
-    bool supported = true;
-    if (m_emulationGl) {
-        supported &= m_emulationGl->isFormatSupported(format);
-    }
-    if (m_emulationVk) {
-        supported &= vk::isFormatSupported(format);
-    }
-    return supported;
-}
-
 HandleType FrameBuffer::createColorBuffer(int p_width,
                                           int p_height,
                                           GLenum p_internalFormat,
@@ -1735,7 +1706,7 @@ bool FrameBuffer::getBufferInfo(HandleType p_buffer, int* size) {
 
 bool FrameBuffer::post(HandleType p_colorbuffer, bool needLockAndBind) {
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (m_features.GuestVulkanOnly.enabled) {
+    if (m_guestUsesAngle) {
         flushColorBufferFromGl(p_colorbuffer);
     }
 #endif
@@ -1748,7 +1719,7 @@ bool FrameBuffer::post(HandleType p_colorbuffer, bool needLockAndBind) {
 void FrameBuffer::postWithCallback(HandleType p_colorbuffer, Post::CompletionCallback callback,
                                    bool needLockAndBind) {
 #if GFXSTREAM_ENABLE_HOST_GLES
-    if (m_features.GuestVulkanOnly.enabled) {
+    if (m_guestUsesAngle) {
         flushColorBufferFromGl(p_colorbuffer);
     }
 #endif
@@ -2764,6 +2735,23 @@ std::future<void> FrameBuffer::blockPostWorker(std::future<void> continueSignal)
     return scheduledFuture;
 }
 
+void FrameBuffer::waitForGpuVulkan(uint64_t deviceHandle, uint64_t fenceHandle) {
+    (void)deviceHandle;
+    if (!m_emulationGl) {
+        // Guest ANGLE should always use the asyncWaitForGpuVulkanWithCb call. EmulatedEglFenceSync
+        // is a wrapper over EGLSyncKHR and should not be used for pure Vulkan environment.
+        return;
+    }
+
+#if GFXSTREAM_ENABLE_HOST_GLES
+    // Note: this will always be nullptr.
+    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(fenceHandle);
+
+    // Note: This will always signal right away.
+    SyncThread::get()->triggerBlockedWaitNoTimeline(fenceSync);
+#endif
+}
+
 void FrameBuffer::asyncWaitForGpuVulkanWithCb(uint64_t deviceHandle, uint64_t fenceHandle,
                                               FenceCompletionCallback cb) {
     (void)deviceHandle;
@@ -2772,6 +2760,14 @@ void FrameBuffer::asyncWaitForGpuVulkanWithCb(uint64_t deviceHandle, uint64_t fe
 
 void FrameBuffer::asyncWaitForGpuVulkanQsriWithCb(uint64_t image, FenceCompletionCallback cb) {
     SyncThread::get()->triggerWaitVkQsriWithCompletionCallback((VkImage)image, std::move(cb));
+}
+
+void FrameBuffer::waitForGpuVulkanQsri(uint64_t image) {
+    (void)image;
+    // Signal immediately, because this was a sync wait and it's vulkan.
+#if GFXSTREAM_ENABLE_HOST_GLES
+    SyncThread::get()->triggerBlockedWaitNoTimeline(nullptr);
+#endif
 }
 
 void FrameBuffer::setGuestManagedColorBufferLifetime(bool guestManaged) {
@@ -2853,13 +2849,6 @@ std::unique_ptr<BorrowedImageInfo> FrameBuffer::borrowColorBufferForDisplay(
 
     const auto api = m_useVulkanComposition ? ColorBuffer::UsedApi::kVk : ColorBuffer::UsedApi::kGl;
     return colorBufferPtr->borrowForDisplay(api);
-}
-
-void FrameBuffer::logVulkanDeviceLost() {
-    if (!m_emulationVk) {
-        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "Device lost without VkEmulation?";
-    }
-    vk::onVkDeviceLost();
 }
 
 void FrameBuffer::logVulkanOutOfMemory(VkResult result, const char* function, int line,
@@ -2946,7 +2935,6 @@ const int FrameBuffer::getDisplayActiveConfig() {
 }
 
 bool FrameBuffer::flushColorBufferFromVk(HandleType colorBufferHandle) {
-    AutoLock mutex(m_lock);
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
         ERR("Failed to find ColorBuffer:%d", colorBufferHandle);
@@ -2991,28 +2979,6 @@ int FrameBuffer::waitSyncColorBuffer(HandleType colorBufferHandle) {
     }
 
     return colorBuffer->waitSync();
-}
-
-std::optional<BlobDescriptorInfo> FrameBuffer::exportColorBuffer(HandleType colorBufferHandle) {
-    AutoLock mutex(m_lock);
-
-    ColorBufferPtr colorBuffer = findColorBuffer(colorBufferHandle);
-    if (!colorBuffer) {
-        return std::nullopt;
-    }
-
-    return colorBuffer->exportBlob();
-}
-
-std::optional<BlobDescriptorInfo> FrameBuffer::exportBuffer(HandleType bufferHandle) {
-    AutoLock mutex(m_lock);
-
-    BufferPtr buffer = findBuffer(bufferHandle);
-    if (!buffer) {
-        return std::nullopt;
-    }
-
-    return buffer->exportBlob();
 }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
@@ -3869,6 +3835,17 @@ bool FrameBuffer::readColorBufferContents(HandleType p_colorbuffer, size_t* numB
     }
 
     return colorBuffer->glOpReadContents(numBytes, pixels);
+}
+
+void FrameBuffer::waitForGpu(uint64_t eglsync) {
+    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(eglsync);
+
+    if (!fenceSync) {
+        ERR("err: fence sync 0x%llx not found", (unsigned long long)eglsync);
+        return;
+    }
+
+    SyncThread::get()->triggerBlockedWaitNoTimeline(fenceSync);
 }
 
 void FrameBuffer::asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionCallback cb) {

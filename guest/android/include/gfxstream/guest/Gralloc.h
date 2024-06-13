@@ -20,8 +20,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <vector>
-
 typedef struct AHardwareBuffer AHardwareBuffer;
 
 namespace gfxstream {
@@ -55,19 +53,12 @@ enum {
     GFXSTREAM_AHB_FORMAT_R8_UNORM                 = 0x38,
 };
 
-enum GrallocType {
-    GRALLOC_TYPE_GOLDFISH = 1,
-    GRALLOC_TYPE_MINIGBM = 2,
-    GRALLOC_TYPE_EMULATED = 3,
-};
-
 // Abstraction for gralloc handle conversion
 class Gralloc {
    public:
     virtual ~Gralloc() {}
 
-    virtual GrallocType getGrallocType() = 0;
-    virtual uint32_t createColorBuffer(int width, int height, uint32_t glformat) = 0;
+    virtual uint32_t createColorBuffer(void* rcEnc, int width, int height, uint32_t glformat) = 0;
 
     virtual void acquire(AHardwareBuffer* ahb) = 0;
     virtual void release(AHardwareBuffer* ahb) = 0;
@@ -76,13 +67,6 @@ class Gralloc {
                          AHardwareBuffer** outputAhb) = 0;
 
     virtual int lock(AHardwareBuffer* ahb, uint8_t** ptr) = 0;
-    struct LockedPlane {
-        uint8_t* data = nullptr;
-        uint32_t pixelStrideBytes = 0;
-        uint32_t rowStrideBytes = 0;
-    };
-    // If AHB is a YUV format, always returns Y, then U, then V.
-    virtual int lockPlanes(AHardwareBuffer* ahb, std::vector<LockedPlane>* ahbPlanes) = 0;
     virtual int unlock(AHardwareBuffer* ahb) = 0;
 
     virtual const native_handle_t* getNativeHandle(const AHardwareBuffer* ahb) = 0;
@@ -113,7 +97,7 @@ class Gralloc {
     virtual bool treatBlobAsImage() { return false; }
 };
 
-Gralloc* createPlatformGralloc(int32_t descriptor = -1);
+Gralloc* createPlatformGralloc(int deviceFd = -1);
 
 }  // namespace gfxstream
 

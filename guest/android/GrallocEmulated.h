@@ -51,7 +51,6 @@ class EmulatedAHardwareBuffer {
     void release();
 
     int lock(uint8_t** ptr);
-    int lockPlanes(std::vector<Gralloc::LockedPlane>* ahbPlanes);
     int unlock();
 
    private:
@@ -65,11 +64,9 @@ class EmulatedAHardwareBuffer {
 
 class EmulatedGralloc : public Gralloc {
    public:
-    EmulatedGralloc(int32_t descriptor);
-    ~EmulatedGralloc();
+    EmulatedGralloc();
 
-    GrallocType getGrallocType() override;
-    uint32_t createColorBuffer(int width, int height, uint32_t glFormat) override;
+    uint32_t createColorBuffer(void*, int width, int height, uint32_t glFormat) override;
 
     int allocate(uint32_t width, uint32_t height, uint32_t format, uint64_t usage,
                  AHardwareBuffer** outputAhb) override;
@@ -80,7 +77,6 @@ class EmulatedGralloc : public Gralloc {
     void release(AHardwareBuffer* ahb) override;
 
     int lock(AHardwareBuffer* ahb, uint8_t** ptr) override;
-    int lockPlanes(AHardwareBuffer* ahb, std::vector<LockedPlane>* ahbPlanes) override;
     int unlock(AHardwareBuffer* ahb) override;
 
     uint32_t getHostHandle(const native_handle_t* handle) override;
@@ -102,7 +98,6 @@ class EmulatedGralloc : public Gralloc {
     int getId(const AHardwareBuffer* ahb, uint64_t* id) override;
 
    private:
-    std::unique_ptr<VirtGpuDevice> mDevice;
     std::vector<std::unique_ptr<EmulatedAHardwareBuffer>> mOwned;
 };
 

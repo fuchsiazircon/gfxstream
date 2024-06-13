@@ -15,13 +15,14 @@
 */
 #include "gfxstream/guest/GLClientState.h"
 
-#include <cutils/log.h>
+#include "GLESTextureUtils.h"
+#include "ErrorLog.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include "GLESTextureUtils.h"
 #include "glUtils.h"
+
+#include <cutils/log.h>
 
 #ifndef MAX
 #define MAX(a, b) ((a) < (b) ? (b) : (a))

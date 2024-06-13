@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <cutils/log.h>
 #include <lib/zx/vmo.h>
 #include <msd-virtio-gpu/magma-virtio-gpu-defs.h>
 #include <os_dirent.h>
@@ -24,8 +25,6 @@
 #include <cstdlib>
 
 #include "FuchsiaVirtGpu.h"
-#include "Sync.h"
-#include "util/log.h"
 
 FuchsiaVirtGpuDevice::FuchsiaVirtGpuDevice(enum VirtGpuCapset capset, magma_device_t device)
     : VirtGpuDevice(capset), device_(device) {
@@ -54,9 +53,9 @@ FuchsiaVirtGpuDevice::FuchsiaVirtGpuDevice(enum VirtGpuCapset capset, magma_devi
             zx::vmo capset_info(buffer);
             zx_status_t status =
                 capset_info.read(&mCaps.vulkanCapset, /*offset=*/0, sizeof(struct vulkanCapset));
-            mesa_logi("Got capset result, read status %d", status);
+            ALOGD("Got capset result, read status %d", status);
         } else {
-            mesa_loge("Query(%lu) failed: status %d, expected buffer result", query_id, status);
+            ALOGE("Query(%lu) failed: status %d, expected buffer result", query_id, status);
         }
 
         // We always need an ASG blob in some cases, so always define blobAlignment
@@ -71,35 +70,35 @@ FuchsiaVirtGpuDevice::~FuchsiaVirtGpuDevice() { magma_device_release(device_); }
 int64_t FuchsiaVirtGpuDevice::getDeviceHandle(void) { return device_; }
 
 VirtGpuResourcePtr FuchsiaVirtGpuDevice::createBlob(const struct VirtGpuCreateBlob& blobCreate) {
-    mesa_loge("%s: unimplemented", __func__);
+    ALOGE("%s: unimplemented", __func__);
     return nullptr;
 }
 
 VirtGpuResourcePtr FuchsiaVirtGpuDevice::createResource(uint32_t width, uint32_t height,
-                                                        uint32_t stride, uint32_t size,
-                                                        uint32_t virglFormat, uint32_t target,
-                                                        uint32_t bind) {
-    mesa_loge("%s: unimplemented", __func__);
+                                                        uint32_t stride, uint32_t virglFormat,
+                                                        uint32_t target, uint32_t bind) {
+    ALOGE("%s: unimplemented", __func__);
     return nullptr;
 }
 
 VirtGpuResourcePtr FuchsiaVirtGpuDevice::importBlob(const struct VirtGpuExternalHandle& handle) {
-    mesa_loge("%s: unimplemented", __func__);
+    ALOGE("%s: unimplemented", __func__);
     return nullptr;
 }
 
 int FuchsiaVirtGpuDevice::execBuffer(struct VirtGpuExecBuffer& execbuffer,
                                      const VirtGpuResource* blob) {
-    mesa_loge("%s: unimplemented", __func__);
+    ALOGE("%s: unimplemented", __func__);
     return 0;
 }
 
 struct VirtGpuCaps FuchsiaVirtGpuDevice::getCaps(void) { return {}; }
 
-VirtGpuDevice* osCreateVirtGpuDevice(enum VirtGpuCapset capset, int32_t descriptor) {
+VirtGpuDevice* createPlatformVirtGpuDevice(enum VirtGpuCapset capset, int fd) {
     // We don't handle the VirtioGpuPipeStream case.
-    if (descriptor >= 0) {
-        mesa_loge("Fuchsia: fd not handled");
+    if (fd >= 0) {
+        ALOGE("Fuchsia: fd not handled");
+        abort();
         return nullptr;
     }
 
@@ -108,16 +107,16 @@ VirtGpuDevice* osCreateVirtGpuDevice(enum VirtGpuCapset capset, int32_t descript
     struct os_dirent* de;
     os_dir_t* dir = os_opendir(kDevGpu);
     if (!dir) {
-        mesa_loge("Error opening %s", kDevGpu);
+        ALOGE("Error opening %s", kDevGpu);
         return nullptr;
     }
 
-    mesa_logi("Opened dir %s", kDevGpu);
+    ALOGD("Opened dir %s", kDevGpu);
 
     VirtGpuDevice* gpu_device = nullptr;
 
     while ((de = os_readdir(dir)) != NULL) {
-        mesa_logi("Got name %s", de->d_name);
+        ALOGD("Got name %s", de->d_name);
 
         if (strcmp(de->d_name, ".") == 0) {
             continue;
@@ -128,14 +127,14 @@ VirtGpuDevice* osCreateVirtGpuDevice(enum VirtGpuCapset capset, int32_t descript
 
         zx_handle_t device_channel = GetConnectToServiceFunction()(name);
         if (device_channel == ZX_HANDLE_INVALID) {
-            mesa_loge("Failed to open device: %s", name);
+            ALOGE("Failed to open device: %s", name);
             continue;
         }
 
         magma_device_t magma_device;
         magma_status_t status = magma_device_import(device_channel, &magma_device);
         if (status != MAGMA_STATUS_OK) {
-            mesa_loge("magma_device_import failed: %d", status);
+            ALOGE("magma_device_import failed: %d", status);
             continue;
         }
 
@@ -146,9 +145,3 @@ VirtGpuDevice* osCreateVirtGpuDevice(enum VirtGpuCapset capset, int32_t descript
 
     return gpu_device;
 }
-
-namespace gfxstream {
-
-SyncHelper* osCreateSyncHelper() { return nullptr; }
-
-}  // namespace gfxstream

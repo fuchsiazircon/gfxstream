@@ -46,7 +46,14 @@ getProcAddrFuncs = [
 # address using vkGetInstProcAddr() or vkGetDeviceProcAddr(). These function
 # pointers should only be initialized when setting up the dispatch from system
 # loader.
-getProcAddrOnlyFuncs = []
+getProcAddrOnlyFuncs = [
+    "vkGetMTLDeviceMVK",
+    "vkSetMTLTextureMVK",
+    "vkGetMTLTextureMVK",
+    "vkGetMTLBufferMVK",
+    "vkUseIOSurfaceMVK",
+    "vkGetIOSurfaceMVK",
+]
 
 getInstanceProcAddrNoInstanceFuncs = [
     "vkCreateInstance",

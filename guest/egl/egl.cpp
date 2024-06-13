@@ -14,35 +14,41 @@
 * limitations under the License.
 */
 
-#include <GLES3/gl31.h>
-#include <assert.h>
-#include <cutils/log.h>
-#include <cutils/properties.h>
-#include <cutils/trace.h>
-#include <poll.h>
-#include <qemu_pipe_bp.h>
-#include <time.h>
-#include <xf86drm.h>
-
 #include <atomic>
+#include <time.h>
 
-#include "ClientAPIExts.h"
-#include "EGLImage.h"
-#include "GL2Encoder.h"
-#include "GLEncoder.h"
+#include <assert.h>
+
 #include "HostConnection.h"
-#include "ProcessPipe.h"
 #include "ThreadInfo.h"
-#include "VirtGpu.h"
-#include "aemu/base/Tracing.h"
 #include "aemu/base/threads/AndroidThread.h"
-#include "eglContext.h"
 #include "eglDisplay.h"
 #include "eglSync.h"
 #include "egl_ftable.h"
+#include <cutils/log.h>
+#include <cutils/properties.h>
+#include "goldfish_sync.h"
 #include "gfxstream/guest/GLClientState.h"
 #include "gfxstream/guest/GLSharedGroup.h"
-#include "gfxstream/guest/goldfish_sync.h"
+#include "eglContext.h"
+#include "ClientAPIExts.h"
+#include "EGLImage.h"
+#include "ProcessPipe.h"
+
+#include <qemu_pipe_bp.h>
+
+#include "GLEncoder.h"
+#include "GL2Encoder.h"
+
+#include <GLES3/gl31.h>
+
+#include <xf86drm.h>
+#include <poll.h>
+#include "VirtGpu.h"
+#include "virtgpu_drm.h"
+
+#include "aemu/base/Tracing.h"
+#include <cutils/trace.h>
 
 using gfxstream::guest::GLClientState;
 using gfxstream::guest::getCurrentThreadId;
@@ -152,26 +158,26 @@ const char *  eglStrError(EGLint err)
         return ret;                                                  \
     }
 
-#define DEFINE_AND_VALIDATE_HOST_CONNECTION_FOR_TLS(ret, tls)                      \
-    HostConnection* hostCon = HostConnection::getWithThreadInfo(tls, kCapsetNone); \
-    if (!hostCon) {                                                                \
-        ALOGE("egl: Failed to get host connection\n");                             \
-        return ret;                                                                \
-    }                                                                              \
-    ExtendedRCEncoderContext* rcEnc = hostCon->rcEncoder();                        \
-    if (!rcEnc) {                                                                  \
-        ALOGE("egl: Failed to get renderControl encoder context\n");               \
-        return ret;                                                                \
-    }                                                                              \
-    auto const* grallocHelper = hostCon->grallocHelper();                          \
-    if (!grallocHelper) {                                                          \
-        ALOGE("egl: Failed to get grallocHelper\n");                               \
-        return ret;                                                                \
-    }                                                                              \
-    auto* anwHelper = hostCon->anwHelper();                                        \
-    if (!anwHelper) {                                                              \
-        ALOGE("egl: Failed to get anwHelper\n");                                   \
-        return ret;                                                                \
+#define DEFINE_AND_VALIDATE_HOST_CONNECTION_FOR_TLS(ret, tls)         \
+    HostConnection* hostCon = HostConnection::getWithThreadInfo(tls); \
+    if (!hostCon) {                                                   \
+        ALOGE("egl: Failed to get host connection\n");                \
+        return ret;                                                   \
+    }                                                                 \
+    ExtendedRCEncoderContext* rcEnc = hostCon->rcEncoder();           \
+    if (!rcEnc) {                                                     \
+        ALOGE("egl: Failed to get renderControl encoder context\n");  \
+        return ret;                                                   \
+    }                                                                 \
+    auto const* grallocHelper = hostCon->grallocHelper();             \
+    if (!grallocHelper) {                                             \
+        ALOGE("egl: Failed to get grallocHelper\n");                  \
+        return ret;                                                   \
+    }                                                                 \
+    auto* anwHelper = hostCon->anwHelper();                           \
+    if (!anwHelper) {                                                 \
+        ALOGE("egl: Failed to get anwHelper\n");                      \
+        return ret;                                                   \
     }
 
 #define VALIDATE_CONTEXT_RETURN(context,ret)  \
@@ -331,6 +337,8 @@ struct app_time_metric_t {
             float avgMs = ns2ms(totalAppTime) / numSamples;
             float minMs = ns2ms(minAppTime);
             float maxMs = ns2ms(maxAppTime);
+            // B* needs the following log.
+            ALOGD("app_time_stats: avg=%0.2fms min=%0.2fms max=%0.2fms count=%u", avgMs, minMs, maxMs, numSamples);
             totalAppTime = 0;
             minAppTime = 0;
             maxAppTime = 0;
@@ -660,7 +668,7 @@ static uint64_t createNativeSync_virtioGpu(
         exec.command_size = sizeof(exportSync);
         exec.flags = kFenceOut;
         if (instance->execBuffer(exec, /*blob=*/nullptr)) {
-            ALOGE("Failed to execbuffer to create sync.");
+            ERR("Failed to execbuffer to create sync.");
             return 0;
         }
         *fd_out = exec.handle.osHandle
@@ -889,13 +897,7 @@ EGLBoolean egl_pbuffer_surface_t::init(GLenum pixelFormat)
         return EGL_FALSE;
     }
 
-    uint32_t rcColorBuffer = 0;
-    if (grallocHelper->getGrallocType() == gfxstream::GRALLOC_TYPE_GOLDFISH) {
-        rcColorBuffer = rcEnc->rcCreateColorBuffer(rcEnc, getWidth(), getHeight(), pixelFormat);
-    } else {
-        rcColorBuffer = grallocHelper->createColorBuffer(getWidth(), getHeight(), pixelFormat);
-    }
-
+    rcColorBuffer = grallocHelper->createColorBuffer(rcEnc, getWidth(), getHeight(), pixelFormat);
     if (!rcColorBuffer) {
         ALOGE("rcCreateColorBuffer returned 0");
         return EGL_FALSE;
@@ -2263,11 +2265,6 @@ EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target, EG
             case HAL_PIXEL_FORMAT_RGBA_1010102:
             case HAL_PIXEL_FORMAT_YCBCR_420_888:
             case HAL_PIXEL_FORMAT_YCBCR_P010:
-            case HAL_PIXEL_FORMAT_DEPTH_16:
-            case HAL_PIXEL_FORMAT_DEPTH_24:
-            case HAL_PIXEL_FORMAT_DEPTH_24_STENCIL_8:
-            case HAL_PIXEL_FORMAT_DEPTH_32F:
-            case HAL_PIXEL_FORMAT_DEPTH_32F_STENCIL_8:
                 break;
             case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
                 ALOGW("%s:%d using HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED\n", __func__, __LINE__);

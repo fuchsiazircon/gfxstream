@@ -16,59 +16,23 @@
 #include <string.h>
 
 #include "../vulkan_enc/vk_util.h"
-#include "GfxStreamConnectionManager.h"
-#include "GfxStreamRenderControl.h"
-#include "GfxStreamVulkanConnection.h"
+#include "HostConnection.h"
+#include "ProcessPipe.h"
 #include "ResourceTracker.h"
 #include "VkEncoder.h"
 #include "gfxstream_vk_entrypoints.h"
 #include "gfxstream_vk_private.h"
-#include "util/perf/cpu_trace.h"
 #include "vk_alloc.h"
 #include "vk_device.h"
 #include "vk_instance.h"
 #include "vk_sync_dummy.h"
 
-uint32_t gSeqno = 0;
-uint32_t gNoRenderControlEnc = 0;
-
-static gfxstream::vk::VkEncoder* getVulkanEncoder(GfxStreamConnectionManager* mgr) {
-    if (!gNoRenderControlEnc) {
-        int32_t ret = renderControlInit(mgr, nullptr);
-        if (ret) {
-            mesa_loge("Failed to initialize renderControl when getting VK encoder");
-            return nullptr;
-        }
-    }
-
-    gfxstream::vk::VkEncoder* vkEncoder =
-        (gfxstream::vk::VkEncoder*)mgr->getEncoder(GFXSTREAM_CONNECTION_VULKAN);
-
-    if (vkEncoder == nullptr) {
-        auto stream = mgr->getStream();
-        int32_t ret = mgr->addConnection(GFXSTREAM_CONNECTION_VULKAN,
-                                         std::make_unique<GfxStreamVulkanConnection>(stream));
-        if (ret) {
-            return nullptr;
-        }
-
-        vkEncoder = (gfxstream::vk::VkEncoder*)mgr->getEncoder(GFXSTREAM_CONNECTION_VULKAN);
-    }
-
-    return vkEncoder;
-}
-
-static GfxStreamConnectionManager* getConnectionManager(void) {
-    auto transport = renderControlGetTransport();
-    return GfxStreamConnectionManager::getThreadLocalInstance(transport, kCapsetGfxStreamVulkan);
-}
-
-#define VK_HOST_CONNECTION(ret)                               \
-    GfxStreamConnectionManager* mgr = getConnectionManager(); \
-    gfxstream::vk::VkEncoder* vkEnc = getVulkanEncoder(mgr);  \
-    if (!vkEnc) {                                             \
-        mesa_loge("vulkan: Failed to get Vulkan encoder\n");  \
-        return ret;                                           \
+#define VK_HOST_CONNECTION(ret)                                                    \
+    HostConnection* hostCon = HostConnection::getOrCreate(kCapsetGfxStreamVulkan); \
+    gfxstream::vk::VkEncoder* vkEnc = hostCon->vkEncoder();                        \
+    if (!vkEnc) {                                                                  \
+        mesa_loge("vulkan: Failed to get Vulkan encoder\n");                       \
+        return ret;                                                                \
     }
 
 namespace {
@@ -79,11 +43,8 @@ static struct vk_instance_extension_table gfxstream_vk_instance_extensions_suppo
 // Provided by Mesa components only; never encoded/decoded through gfxstream
 static const char* const kMesaOnlyInstanceExtension[] = {
     VK_KHR_SURFACE_EXTENSION_NAME,
-#if defined(GFXSTREAM_VK_WAYLAND)
+#if defined(LINUX_GUEST_BUILD)
     VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
-#endif
-#if defined(GFXSTREAM_VK_X11)
-    VK_KHR_XCB_SURFACE_EXTENSION_NAME,
 #endif
     VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
 };
@@ -92,33 +53,40 @@ static const char* const kMesaOnlyDeviceExtensions[] = {
     VK_KHR_SWAPCHAIN_EXTENSION_NAME,
 };
 
+static HostConnection* getConnection(void) {
+    auto hostCon = HostConnection::getOrCreate(kCapsetGfxStreamVulkan);
+    return hostCon;
+}
+
+static gfxstream::vk::VkEncoder* getVkEncoder(HostConnection* con) { return con->vkEncoder(); }
+
 static VkResult SetupInstanceForProcess(void) {
-    auto mgr = getConnectionManager();
-    if (!mgr) {
+    uint32_t noRenderControlEnc = 0;
+    HostConnection* hostCon = getConnection();
+    if (!hostCon) {
         mesa_loge("vulkan: Failed to get host connection\n");
         return VK_ERROR_DEVICE_LOST;
     }
 
-    gfxstream::vk::ResourceTracker::get()->setupCaps(gNoRenderControlEnc);
-    gfxstream::vk::ResourceTracker::get()->setupPlatformHelpers();
+    gfxstream::vk::ResourceTracker::get()->setupCaps(noRenderControlEnc);
     // Legacy goldfish path: could be deleted once goldfish not used guest-side.
-    if (!gNoRenderControlEnc) {
-        struct GfxStreamVkFeatureInfo features = {};
-        int32_t ret = renderControlInit(mgr, &features);
-        if (ret) {
-            mesa_loge("Failed to initialize renderControl ");
+    if (!noRenderControlEnc) {
+        // Implicitly sets up sequence number
+        ExtendedRCEncoderContext* rcEnc = hostCon->rcEncoder();
+        if (!rcEnc) {
+            mesa_loge("vulkan: Failed to get renderControl encoder context\n");
             return VK_ERROR_DEVICE_LOST;
         }
 
-        gfxstream::vk::ResourceTracker::get()->setupFeatures(&features);
+        gfxstream::vk::ResourceTracker::get()->setupFeatures(rcEnc->featureInfo_const());
     }
 
     gfxstream::vk::ResourceTracker::get()->setThreadingCallbacks({
-        .hostConnectionGetFunc = getConnectionManager,
-        .vkEncoderGetFunc = getVulkanEncoder,
+        .hostConnectionGetFunc = getConnection,
+        .vkEncoderGetFunc = getVkEncoder,
     });
-    gfxstream::vk::ResourceTracker::get()->setSeqnoPtr(&gSeqno);
-    gfxstream::vk::VkEncoder* vkEnc = getVulkanEncoder(mgr);
+    gfxstream::vk::ResourceTracker::get()->setSeqnoPtr(getSeqnoPtrForProcess());
+    gfxstream::vk::VkEncoder* vkEnc = getVkEncoder(hostCon);
     if (!vkEnc) {
         mesa_loge("vulkan: Failed to get Vulkan encoder\n");
         return VK_ERROR_DEVICE_LOST;
@@ -331,7 +299,7 @@ static struct vk_instance_extension_table* get_instance_extensions() {
 VkResult gfxstream_vk_CreateInstance(const VkInstanceCreateInfo* pCreateInfo,
                                      const VkAllocationCallbacks* pAllocator,
                                      VkInstance* pInstance) {
-    MESA_TRACE_SCOPE("vkCreateInstance");
+    AEMU_SCOPED_TRACE("vkCreateInstance");
 
     struct gfxstream_vk_instance* instance;
 
@@ -345,6 +313,7 @@ VkResult gfxstream_vk_CreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     VkResult result = VK_SUCCESS;
     /* Encoder call */
     {
+        ALOGV("calling setup instance internally");
         result = SetupInstanceForProcess();
         if (VK_SUCCESS != result) {
             return vk_error(NULL, result);
@@ -394,7 +363,7 @@ VkResult gfxstream_vk_CreateInstance(const VkInstanceCreateInfo* pCreateInfo,
 }
 
 void gfxstream_vk_DestroyInstance(VkInstance _instance, const VkAllocationCallbacks* pAllocator) {
-    MESA_TRACE_SCOPE("vkDestroyInstance");
+    AEMU_SCOPED_TRACE("vkDestroyInstance");
     if (VK_NULL_HANDLE == _instance) return;
 
     VK_FROM_HANDLE(gfxstream_vk_instance, instance, _instance);
@@ -408,16 +377,15 @@ void gfxstream_vk_DestroyInstance(VkInstance _instance, const VkAllocationCallba
     // To make End2EndTests happy, since now the host connection is statically linked to
     // libvulkan_ranchu.so [separate HostConnections now].
 #if defined(END2END_TESTS)
-    mgr->threadLocalExit();
-    VirtGpuDevice::resetInstance();
-    gSeqno = 0;
+    hostCon->exit();
+    processPipeRestart();
 #endif
 }
 
 VkResult gfxstream_vk_EnumerateInstanceExtensionProperties(const char* pLayerName,
                                                            uint32_t* pPropertyCount,
                                                            VkExtensionProperties* pProperties) {
-    MESA_TRACE_SCOPE("vkvkEnumerateInstanceExtensionProperties");
+    AEMU_SCOPED_TRACE("vkvkEnumerateInstanceExtensionProperties");
     (void)pLayerName;
 
     return vk_enumerate_instance_extension_properties(get_instance_extensions(), pPropertyCount,
@@ -428,7 +396,7 @@ VkResult gfxstream_vk_EnumerateDeviceExtensionProperties(VkPhysicalDevice physic
                                                          const char* pLayerName,
                                                          uint32_t* pPropertyCount,
                                                          VkExtensionProperties* pProperties) {
-    MESA_TRACE_SCOPE("vkEnumerateDeviceExtensionProperties");
+    AEMU_SCOPED_TRACE("vkEnumerateDeviceExtensionProperties");
     (void)pLayerName;
     VK_FROM_HANDLE(vk_physical_device, pdevice, physicalDevice);
 
@@ -448,7 +416,7 @@ VkResult gfxstream_vk_EnumerateDeviceExtensionProperties(VkPhysicalDevice physic
 VkResult gfxstream_vk_CreateDevice(VkPhysicalDevice physicalDevice,
                                    const VkDeviceCreateInfo* pCreateInfo,
                                    const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-    MESA_TRACE_SCOPE("vkCreateDevice");
+    AEMU_SCOPED_TRACE("vkCreateDevice");
     VK_FROM_HANDLE(gfxstream_vk_physical_device, gfxstream_physicalDevice, physicalDevice);
     VkResult result = (VkResult)0;
 
@@ -545,7 +513,7 @@ VkResult gfxstream_vk_CreateDevice(VkPhysicalDevice physicalDevice,
 }
 
 void gfxstream_vk_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
-    MESA_TRACE_SCOPE("vkDestroyDevice");
+    AEMU_SCOPED_TRACE("vkDestroyDevice");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     if (VK_NULL_HANDLE == device) return;
 
@@ -563,7 +531,7 @@ void gfxstream_vk_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pA
 
 void gfxstream_vk_GetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex,
                                  VkQueue* pQueue) {
-    MESA_TRACE_SCOPE("vkGetDeviceQueue");
+    AEMU_SCOPED_TRACE("vkGetDeviceQueue");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     struct gfxstream_vk_queue* gfxstream_queue = (struct gfxstream_vk_queue*)vk_zalloc(
         &gfxstream_device->vk.alloc, sizeof(struct gfxstream_vk_queue), 8,
@@ -595,7 +563,7 @@ void gfxstream_vk_GetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uin
 
 void gfxstream_vk_GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo,
                                   VkQueue* pQueue) {
-    MESA_TRACE_SCOPE("vkGetDeviceQueue2");
+    AEMU_SCOPED_TRACE("vkGetDeviceQueue2");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     struct gfxstream_vk_queue* gfxstream_queue = (struct gfxstream_vk_queue*)vk_zalloc(
         &gfxstream_device->vk.alloc, sizeof(struct gfxstream_vk_queue), 8,
@@ -666,7 +634,7 @@ PFN_vkVoidFunction gfxstream_vk_GetInstanceProcAddr(VkInstance _instance, const 
 }
 
 PFN_vkVoidFunction gfxstream_vk_GetDeviceProcAddr(VkDevice _device, const char* pName) {
-    MESA_TRACE_SCOPE("vkGetDeviceProcAddr");
+    AEMU_SCOPED_TRACE("vkGetDeviceProcAddr");
     VK_FROM_HANDLE(gfxstream_vk_device, device, _device);
     return vk_device_get_proc_addr(&device->vk, pName);
 }
@@ -674,7 +642,7 @@ PFN_vkVoidFunction gfxstream_vk_GetDeviceProcAddr(VkDevice _device, const char* 
 VkResult gfxstream_vk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                                      const VkAllocationCallbacks* pAllocator,
                                      VkDeviceMemory* pMemory) {
-    MESA_TRACE_SCOPE("vkAllocateMemory");
+    AEMU_SCOPED_TRACE("vkAllocateMemory");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     VkResult vkAllocateMemory_VkResult_return = (VkResult)0;
     /* VkMemoryDedicatedAllocateInfo */
@@ -699,7 +667,7 @@ VkResult gfxstream_vk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo
 
 VkResult gfxstream_vk_EnumerateInstanceLayerProperties(uint32_t* pPropertyCount,
                                                        VkLayerProperties* pProperties) {
-    MESA_TRACE_SCOPE("vkEnumerateInstanceLayerProperties");
+    AEMU_SCOPED_TRACE("vkEnumerateInstanceLayerProperties");
     auto result = SetupInstanceForProcess();
     if (VK_SUCCESS != result) {
         return vk_error(NULL, result);
@@ -716,7 +684,7 @@ VkResult gfxstream_vk_EnumerateInstanceLayerProperties(uint32_t* pPropertyCount,
 }
 
 VkResult gfxstream_vk_EnumerateInstanceVersion(uint32_t* pApiVersion) {
-    MESA_TRACE_SCOPE("vkEnumerateInstanceVersion");
+    AEMU_SCOPED_TRACE("vkEnumerateInstanceVersion");
     auto result = SetupInstanceForProcess();
     if (VK_SUCCESS != result) {
         return vk_error(NULL, result);
@@ -743,7 +711,7 @@ static std::vector<VkWriteDescriptorSet> transformDescriptorSetList(
         outDescriptorSet = srcDescriptorSet;
 
         bufferInfos.push_back(std::vector<VkDescriptorBufferInfo>());
-        bufferInfos[i].resize(descriptorCount);
+        bufferInfos[i].reserve(descriptorCount);
         memset(&bufferInfos[i][0], 0, sizeof(VkDescriptorBufferInfo) * descriptorCount);
         for (uint32_t j = 0; j < descriptorCount; ++j) {
             const auto* srcBufferInfo = srcDescriptorSet.pBufferInfo;
@@ -766,7 +734,7 @@ void gfxstream_vk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWrite
                                        const VkWriteDescriptorSet* pDescriptorWrites,
                                        uint32_t descriptorCopyCount,
                                        const VkCopyDescriptorSet* pDescriptorCopies) {
-    MESA_TRACE_SCOPE("vkUpdateDescriptorSets");
+    AEMU_SCOPED_TRACE("vkUpdateDescriptorSets");
     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
     {
         auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();

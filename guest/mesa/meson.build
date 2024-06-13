@@ -868,12 +868,9 @@ prog_python = import('python').find_installation('python3')
 has_mako = run_command(
   prog_python, '-c',
   '''
-try:
-  from packaging.version import Version
-except:
-  from distutils.version import StrictVersion as Version
+from distutils.version import StrictVersion
 import mako
-assert Version(mako.__version__) >= Version("0.8.0")
+assert StrictVersion(mako.__version__) >= StrictVersion("0.8.0")
   ''', check: false)
 if has_mako.returncode() != 0
   error('Python (3.x) mako module >= 0.8.0 required to build mesa.')

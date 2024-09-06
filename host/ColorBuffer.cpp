@@ -22,8 +22,8 @@
 #include "host-common/logging.h"
 #include "vulkan/ColorBufferVk.h"
 #include "vulkan/VkCommonOperations.h"
-#include "FrameBuffer.h"
 
+using android::base::ManagedDescriptor;
 using emugl::ABORT_REASON_OTHER;
 using emugl::FatalError;
 
@@ -109,14 +109,8 @@ std::shared_ptr<ColorBuffer> ColorBuffer::create(gl::EmulationGl* emulationGl,
         auto memoryExport = vk::exportColorBufferMemory(handle);
         if (memoryExport) {
             if (colorBuffer->mColorBufferGl->importMemory(
-#ifdef _WIN32
-                    ManagedDescriptor(static_cast<DescriptorType>(
-                        reinterpret_cast<void*>(memoryExport->handleInfo.handle))),
-#else
-                    ManagedDescriptor(static_cast<DescriptorType>(memoryExport->handleInfo.handle)),
-#endif
-                    memoryExport->size, memoryExport->dedicatedAllocation,
-                    memoryExport->linearTiling)) {
+                    std::move(memoryExport->descriptor), memoryExport->size,
+                    memoryExport->dedicatedAllocation, memoryExport->linearTiling)) {
                 colorBuffer->mGlAndVkAreSharingExternalMemory = true;
             } else {
                 ERR("Failed to import memory to ColorBufferGl:%d", handle);
@@ -170,7 +164,7 @@ void ColorBuffer::restore() {
 }
 
 void ColorBuffer::readToBytes(int x, int y, int width, int height, GLenum pixelsFormat,
-                              GLenum pixelsType, void* outPixels, uint64_t outPixelsSize) {
+                              GLenum pixelsType, void* outPixels) {
     touch();
 
 #if GFXSTREAM_ENABLE_HOST_GLES
@@ -181,7 +175,7 @@ void ColorBuffer::readToBytes(int x, int y, int width, int height, GLenum pixels
 #endif
 
     if (mColorBufferVk) {
-        mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+        mColorBufferVk->readToBytes(x, y, width, height, outPixels);
         return;
     }
 
@@ -205,18 +199,18 @@ void ColorBuffer::readToBytesScaled(int pixelsWidth, int pixelsHeight, GLenum pi
 }
 
 void ColorBuffer::readYuvToBytes(int x, int y, int width, int height, void* outPixels,
-                                 uint32_t outPixelsSize) {
+                                 uint32_t pixelsSize) {
     touch();
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (mColorBufferGl) {
-        mColorBufferGl->readPixelsYUVCached(x, y, width, height, outPixels, outPixelsSize);
+        mColorBufferGl->readPixelsYUVCached(x, y, width, height, outPixels, pixelsSize);
         return;
     }
 #endif
 
     if (mColorBufferVk) {
-        mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+        mColorBufferVk->readToBytes(x, y, width, height, outPixels);
         return;
     }
 
@@ -438,7 +432,7 @@ bool ColorBuffer::invalidateForVk() {
     return true;
 }
 
-bool ColorBuffer::importNativeResource(void* nativeResource, uint32_t type) {
+bool ColorBuffer::importNativeResource(void* nativeResource, uint32_t type, bool preserveContent) {
     switch (type) {
         case RESOURCE_TYPE_VK_EXT_MEMORY_HANDLE: {
             if (mColorBufferGl) {
@@ -453,21 +447,7 @@ bool ColorBuffer::importNativeResource(void* nativeResource, uint32_t type) {
                        "import.";
                 return false;
             }
-
-            uint32_t extMemStreamHandleType = 0x0;
-#if defined(__QNX__)
-            // TODO(aruby@blackberry.com): Remove RESOURCE_TYPE_VK_EXT_MEMORY_HANDLE,
-            // require STREAM_* types to be specified directly (allowing for multiple external
-            // memory memory handle types on a given platform).
-            extMemStreamHandleType = STREAM_MEM_HANDLE_TYPE_SCREEN_BUFFER_QNX;
-#endif
-            if (extMemStreamHandleType) {
-                return mColorBufferVk->importExtMemoryHandle(nativeResource,
-                                                             extMemStreamHandleType);
-            } else {
-                ERR("importNativeResource not supported for this platform.");
-                return false;
-            }
+            return mColorBufferVk->importExtMemoryHandle(nativeResource, type, preserveContent);
         }
         default:
             GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))

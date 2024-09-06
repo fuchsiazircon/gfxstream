@@ -49,7 +49,7 @@ class EmulatedPhysicalDeviceMemoryProperties {
         return mHostMemoryProperties;
     }
 
-    uint32_t getGuestColorBufferMemoryTypeIndex() const {
+    const uint32_t getGuestColorBufferMemoryTypeIndex() const {
         return mGuestColorBufferMemoryTypeIndex;
     }
 

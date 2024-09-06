@@ -77,20 +77,17 @@ class DeviceOpTracker {
     using OpPollingFunction = std::function<DeviceOpStatus()>;
 
     void AddPendingDeviceOp(OpPollingFunction pollFunction);
-    struct PollFunction {
-        OpPollingFunction func;
-        std::chrono::time_point<std::chrono::system_clock> timepoint;
-    };
-    std::mutex mPollFunctionsMutex;
-    std::deque<PollFunction> mPollFunctions;
 
-    struct PendingGarbage {
+    std::mutex mPollFunctionsMutex;
+    std::deque<OpPollingFunction> mPollFunctions;
+
+    struct PendingGarabage {
         DeviceOpWaitable waitable;
         std::variant<VkFence, VkSemaphore> obj;
         std::chrono::time_point<std::chrono::system_clock> timepoint;
     };
     std::mutex mPendingGarbageMutex;
-    std::deque<PendingGarbage> mPendingGarbage;
+    std::deque<PendingGarabage> mPendingGarbage;
 };
 
 class DeviceOpBuilder {

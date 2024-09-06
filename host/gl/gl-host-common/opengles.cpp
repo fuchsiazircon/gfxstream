@@ -25,7 +25,6 @@
 #include "host-common/address_space_graphics_types.h"
 #include "host-common/GfxstreamFatalError.h"
 #include "host-common/GoldfishDma.h"
-#include "host-common/logging.h"
 #include "host-common/RefcountPipe.h"
 #include "host-common/FeatureControl.h"
 #include "host-common/globals.h"
@@ -38,7 +37,6 @@
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "OpenGLESDispatch/GLESv2Dispatch.h"
 
-
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,17 +45,22 @@
 
 #define D(...)
 #define DD(...)
+#define E(...)
 
-#define I(fmt, ...)                                     \
-    do {                                                \
-        GFXSTREAM_LOG(stderr, 'I', fmt, ##__VA_ARGS__); \
-    } while (0);
-
-#define E(fmt, ...)                                     \
-    do {                                                \
-        GFXSTREAM_LOG(stderr, 'E', fmt, ##__VA_ARGS__); \
-    } while (0);
-
+// #define D(...) do { \
+//     VERBOSE_PRINT(init,__VA_ARGS__); \
+//     android_opengl_logger_write(__VA_ARGS__); \
+// } while(0);
+//
+// #define DD(...) do { \
+//     VERBOSE_PRINT(gles,__VA_ARGS__); \
+//     android_opengl_logger_write(__VA_ARGS__); \
+// } while(0);
+//
+// #define E(fmt,...) do { \
+//     derror(fmt, ##__VA_ARGS__); \
+//     android_opengl_logger_write(fmt "\n", ##__VA_ARGS__); \
+// } while(0);
 
 using android::base::pj;
 using android::base::SharedLibrary;
@@ -90,8 +93,7 @@ static gfxstream::RendererPtr sRenderer = nullptr;
 int android_prepareOpenglesEmulation() {
     android_init_opengl_logger();
 
-    bool glFineLogging = (android::base::getEnvironmentVariable("ANDROID_EMUGL_FINE_LOG") == "1") ||
-                         (android::base::getEnvironmentVariable("ANDROID_EMUGL_VERBOSE") == "1");
+    bool glFineLogging = android::base::getEnvironmentVariable("ANDROID_EMUGL_FINE_LOG") == "1";
     bool glLogPrinting = android::base::getEnvironmentVariable("ANDROID_EMUGL_LOG_PRINT") == "1";
 
     AndroidOpenglLoggerFlags loggerFlags =
@@ -146,8 +148,8 @@ android_startOpenglesRenderer(int width, int height,
 
     const GpuInfoList& gpuList = globalGpuInfoList();
     std::string gpuInfoAsString = gpuList.dump();
-    I("%s: gpu info", __func__);
-    I("%s", gpuInfoAsString.c_str());
+    android_opengl_logger_write("%s: gpu info", __func__);
+    android_opengl_logger_write("%s", gpuInfoAsString.c_str());
 
     sRenderLib->setRenderer(emuglConfig_get_current_renderer());
     sRenderLib->setAvdInfo(guestPhoneApi, guestApiLevel);
@@ -160,7 +162,10 @@ android_startOpenglesRenderer(int width, int height,
             goldfish_sync_register_trigger_wait,
             goldfish_sync_device_exists);
 
-    sRenderLib->setLogger(android_opengl_logger_write);
+    emugl_logger_struct logfuncs;
+    logfuncs.coarse = android_opengl_logger_write;
+    logfuncs.fine = android_opengl_cxt_logger_write;
+    sRenderLib->setLogger(logfuncs);
     sRenderLib->setGLObjectCounter(android::base::GLObjectCounter::get());
     emugl_dma_ops dma_ops;
     dma_ops.get_host_addr = android_goldfish_dma_ops.get_host_addr;
@@ -365,6 +370,7 @@ android_finishOpenglesRenderer()
     }
 }
 
+static gfxstream::RenderOpt sOpt;
 static int sWidth, sHeight;
 static int sNewWidth, sNewHeight;
 

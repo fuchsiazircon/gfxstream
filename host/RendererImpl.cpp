@@ -394,7 +394,15 @@ bool RendererImpl::load(android::base::Stream* stream,
     }
     auto fb = FrameBuffer::getFB();
     assert(fb);
-    return fb->onLoad(stream, textureLoader);
+
+    bool res = true;
+
+    res = fb->onLoad(stream, textureLoader);
+#if GFXSTREAM_ENABLE_HOST_GLES
+    gl::EmulatedEglFenceSync::onLoad(stream);
+#endif
+
+    return res;
 }
 
 void RendererImpl::fillGLESUsages(android_studio::EmulatorGLESUsages* usages) {
@@ -582,12 +590,6 @@ static struct AndroidVirtioGpuOps sVirtioGpuOps = {
             FrameBuffer::getFB()->readColorBuffer(handle, x, y, width, height, format, type,
                                                   pixels);
         },
-    .read_color_buffer2 =
-        [](uint32_t handle, int x, int y, int width, int height, uint32_t format, uint32_t type,
-           void* pixels, uint64_t pixels_size) {
-            FrameBuffer::getFB()->readColorBuffer(handle, x, y, width, height, format, type,
-                                                  pixels, pixels_size);
-        },
     .read_color_buffer_yuv =
         [](uint32_t handle, int x, int y, int width, int height, void* pixels,
            uint32_t pixels_size) {
@@ -652,6 +654,24 @@ static struct AndroidVirtioGpuOps sVirtioGpuOps = {
                 handle, x, y, width, height, (FrameworkFormat)fwkFormat, format, type, pixels,
                 pMetadata);
         },
+    .platform_import_resource =
+        [](uint32_t handle, uint32_t info, void* resource) {
+            return FrameBuffer::getFB()->platformImportResource(handle, info, resource);
+        },
+    .platform_resource_info =
+        [](uint32_t handle, int32_t* width, int32_t* height, int32_t* internal_format) {
+            return FrameBuffer::getFB()->getColorBufferInfo(handle, width, height, internal_format);
+        },
+#if GFXSTREAM_ENABLE_HOST_GLES
+    .platform_create_shared_egl_context =
+        []() { return FrameBuffer::getFB()->platformCreateSharedEglContext(); },
+    .platform_destroy_shared_egl_context =
+        [](void* context) {
+            return FrameBuffer::getFB()->platformDestroySharedEglContext(context);
+        },
+#endif
+    .wait_sync_color_buffer =
+        [](uint32_t handle) { return FrameBuffer::getFB()->waitSyncColorBuffer(handle); },
 };
 
 struct AndroidVirtioGpuOps* RendererImpl::getVirtioGpuOps() {

@@ -25,6 +25,7 @@
 #include <sstream>
 #include <unordered_set>
 
+#include "ExternalObjectManager.h"
 #include "VkDecoderGlobalState.h"
 #include "VkEmulatedPhysicalDeviceMemory.h"
 #include "VkFormatUtils.h"
@@ -58,6 +59,7 @@ namespace {
 
 using android::base::AutoLock;
 using android::base::kNullopt;
+using android::base::ManagedDescriptor;
 using android::base::Optional;
 using android::base::StaticLock;
 using android::base::StaticMap;
@@ -65,10 +67,9 @@ using emugl::ABORT_REASON_OTHER;
 using emugl::FatalError;
 
 #ifndef VERBOSE
-#define VERBOSE(fmt, ...)                    \
-    if (android::base::isVerboseLogging()) { \
-        INFO(fmt, ##__VA_ARGS__);            \
-    }
+#define VERBOSE(fmt, ...)        \
+    if (android::base::isVerboseLogging()) \
+        fprintf(stderr, "%s:%d " fmt "\n", __func__, __LINE__, ##__VA_ARGS__);
 #endif
 
 constexpr size_t kPageBits = 12;
@@ -100,35 +101,21 @@ static bool updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, uint32_
                                              uint32_t w, uint32_t h, const void* pixels,
                                              size_t inputPixelsSize);
 
-static std::optional<ExternalHandleInfo> dupExternalMemory(const ExternalHandleInfo& handleInfo) {
-#if defined(_WIN32)
+#if !defined(__QNX__)
+VK_EXT_MEMORY_HANDLE dupExternalMemory(VK_EXT_MEMORY_HANDLE h) {
+#ifdef _WIN32
     auto myProcessHandle = GetCurrentProcess();
-    HANDLE res;
-    DuplicateHandle(myProcessHandle,
-                    static_cast<HANDLE>(
-                        reinterpret_cast<void*>(handleInfo.handle)),  // source process and handle
+    VK_EXT_MEMORY_HANDLE res;
+    DuplicateHandle(myProcessHandle, h,     // source process and handle
                     myProcessHandle, &res,  // target process and pointer to handle
                     0 /* desired access (ignored) */, true /* inherit */,
                     DUPLICATE_SAME_ACCESS /* same access option */);
-    return ExternalHandleInfo{
-        .handle = reinterpret_cast<ExternalHandleType>(res),
-        .streamHandleType = handleInfo.streamHandleType,
-    };
-#elif defined(__QNX__)
-    if (STREAM_MEM_HANDLE_TYPE_SCREEN_BUFFER_QNX == handleInfo.streamHandleType) {
-        // No dup required for the screen_buffer handle
-        return handleInfo;
-    }
-    // TODO(aruby@blackberry.com): Support dup-ing for OPAQUE_FD or DMABUF types on QNX
-    return std::nullopt;
+    return res;
 #else
-    // TODO(aruby@blackberry.com): Check handleType?
-    return ExternalHandleInfo{
-        .handle = static_cast<ExternalHandleType>(dup(handleInfo.handle)),
-        .streamHandleType = handleInfo.streamHandleType,
-    };
+    return dup(h);
 #endif
 }
+#endif
 
 bool getStagingMemoryTypeIndex(VulkanDispatch* vk, VkDevice device,
                                const VkPhysicalDeviceMemoryProperties* memProps,
@@ -232,26 +219,6 @@ bool getStagingMemoryTypeIndex(VulkanDispatch* vk, VkDevice device,
 
 static VkEmulation* sVkEmulation = nullptr;
 
-VkExternalMemoryHandleTypeFlagBits getDefaultExternalMemoryHandleType() {
-#if defined(_WIN32)
-    return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#else
-
-#if defined(__APPLE__)
-    if (sVkEmulation && sVkEmulation->instanceSupportsMoltenVK) {
-        return VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
-    }
-#endif
-
-#if defined(__QNX__)
-    // TODO(aruby@blackberry.com): Use (DMABUF|OPAQUE_FD) on QNX, when screen_buffer not supported?
-    return VK_EXTERNAL_MEMORY_HANDLE_TYPE_SCREEN_BUFFER_BIT_QNX;
-#endif
-
-    return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-#endif
-}
-
 static bool extensionsSupported(const std::vector<VkExtensionProperties>& currentProps,
                                 const std::vector<const char*>& wantedExtNames) {
     std::vector<bool> foundExts(wantedExtNames.size(), false);
@@ -273,50 +240,6 @@ static bool extensionsSupported(const std::vector<VkExtensionProperties>& curren
     }
 
     return true;
-}
-
-// Return true if format requires sampler YCBCR conversion for VK_IMAGE_ASPECT_COLOR_BIT image
-// views. Table found in spec
-static bool formatRequiresYcbcrConversion(VkFormat format) {
-    switch (format) {
-        case VK_FORMAT_G8B8G8R8_422_UNORM:
-        case VK_FORMAT_B8G8R8G8_422_UNORM:
-        case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
-        case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
-        case VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM:
-        case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
-        case VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM:
-        case VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16:
-        case VK_FORMAT_G10X6B10X6G10X6R10X6_422_UNORM_4PACK16:
-        case VK_FORMAT_B10X6G10X6R10X6G10X6_422_UNORM_4PACK16:
-        case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
-        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
-        case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
-        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
-        case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
-        case VK_FORMAT_R12X4G12X4B12X4A12X4_UNORM_4PACK16:
-        case VK_FORMAT_G12X4B12X4G12X4R12X4_422_UNORM_4PACK16:
-        case VK_FORMAT_B12X4G12X4R12X4G12X4_422_UNORM_4PACK16:
-        case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
-        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
-        case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
-        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
-        case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
-        case VK_FORMAT_G16B16G16R16_422_UNORM:
-        case VK_FORMAT_B16G16R16G16_422_UNORM:
-        case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
-        case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
-        case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
-        case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
-        case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
-        case VK_FORMAT_G8_B8R8_2PLANE_444_UNORM:
-        case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
-        case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16:
-        case VK_FORMAT_G16_B16R16_2PLANE_444_UNORM:
-            return true;
-        default:
-            return false;
-    }
 }
 
 // For a given ImageSupportInfo, populates usageWithExternalHandles and
@@ -381,8 +304,14 @@ static bool getImageFormatExternalMemorySupportInfo(VulkanDispatch* vk, VkPhysic
     VkPhysicalDeviceExternalImageFormatInfo extInfo = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
         0,
-        getDefaultExternalMemoryHandleType(),
+        VK_EXT_MEMORY_HANDLE_TYPE_BIT,
     };
+#if defined(__APPLE__)
+    if (sVkEmulation->instanceSupportsMoltenVK) {
+        // Using a different handle type when in MoltenVK mode
+        extInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_KHR;
+    }
+#endif
 
     VkPhysicalDeviceImageFormatInfo2 formatInfo2 = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
@@ -448,7 +377,13 @@ static bool getImageFormatExternalMemorySupportInfo(VulkanDispatch* vk, VkPhysic
     VkExternalMemoryHandleTypeFlags compatibleHandleTypes =
         outExternalProps.externalMemoryProperties.compatibleHandleTypes;
 
-    VkExternalMemoryHandleTypeFlags handleTypeNeeded = getDefaultExternalMemoryHandleType();
+    VkExternalMemoryHandleTypeFlagBits handleTypeNeeded = VK_EXT_MEMORY_HANDLE_TYPE_BIT;
+#if defined(__APPLE__)
+    if (sVkEmulation->instanceSupportsMoltenVK) {
+        // Using a different handle type when in MoltenVK mode
+        handleTypeNeeded = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_KHR;
+    }
+#endif
 
     info->supportsExternalMemory = (handleTypeNeeded & compatibleHandleTypes) &&
                                    (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT & featureFlags) &&
@@ -797,7 +732,6 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
     std::vector<const char*> moltenVkDeviceExtNames = {
         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
         VK_EXT_METAL_OBJECTS_EXTENSION_NAME,
-        VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME,
     };
 #endif
 
@@ -819,13 +753,8 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
 #if defined(__APPLE__)
     const std::string vulkanIcd = android::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD");
     const bool moltenVKEnabled = (vulkanIcd == "moltenvk");
-    const bool moltenVKSupported = extensionsSupported(instanceExts, moltenVkInstanceExtNames);
-    if (moltenVKEnabled && !moltenVKSupported) {
-        // This might happen if the user manually changes moltenvk ICD library
-        ERR("MoltenVK requested, but the required extensions are not supported.");
-        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "MoltenVK requested, but the required extensions are not supported.";
-    }
-    const bool useMoltenVK = moltenVKEnabled && moltenVKSupported;
+    bool moltenVKSupported = moltenVKEnabled &&
+                             extensionsSupported(instanceExts, moltenVkInstanceExtNames);
 #endif
 
     VkInstanceCreateInfo instCi = {
@@ -882,7 +811,7 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
     }
 
 #if defined(__APPLE__)
-    if (useMoltenVK) {
+    if (moltenVKSupported) {
         INFO("MoltenVK is supported, enabling Vulkan portability.");
         instCi.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
         for (auto extension : moltenVkInstanceExtNames) {
@@ -985,7 +914,7 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
     sVkEmulation->instanceSupportsExternalFenceCapabilities = externalFenceCapabilitiesSupported;
     sVkEmulation->instanceSupportsSurface = surfaceSupported;
 #if defined(__APPLE__)
-    sVkEmulation->instanceSupportsMoltenVK = useMoltenVK;
+    sVkEmulation->instanceSupportsMoltenVK = moltenVKSupported;
 #endif
 
     if (sVkEmulation->instanceSupportsGetPhysicalDeviceProperties2) {
@@ -1007,9 +936,8 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
 
 #if defined(__APPLE__)
     if (sVkEmulation->instanceSupportsMoltenVK) {
-        // Enable some specific extensions on MacOS when moltenVK is used.
+        // Using metal_objects extension on MacOS when moltenVK is used.
         externalMemoryDeviceExtNames.push_back(VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
-        externalMemoryDeviceExtNames.push_back(VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME);
     } else {
         // When MoltenVK is not used(e.g. SwiftShader), use memory fd extension for external memory.
         externalMemoryDeviceExtNames.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
@@ -1052,7 +980,7 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
         deviceInfos[i].glInteropSupported = 0;  // set later
 
 #if defined(__APPLE__)
-        if (useMoltenVK && !extensionsSupported(deviceExts, moltenVkDeviceExtNames)) {
+        if (moltenVKSupported && !extensionsSupported(deviceExts, moltenVkDeviceExtNames)) {
             VK_EMU_INIT_RETURN_OR_ABORT_ON_ERROR(
                 ABORT_REASON_OTHER,
                 "MoltenVK enabled but necessary device extensions are not supported.");
@@ -1167,13 +1095,6 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
                 vk_append_struct(&features2Chain, &deviceDiagnosticsConfigFeatures);
             }
 
-            VkPhysicalDevicePrivateDataFeatures privateDataFeatures = {
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES,
-                .privateData = VK_FALSE};
-            if (extensionsSupported(deviceExts, {VK_EXT_PRIVATE_DATA_EXTENSION_NAME})) {
-                vk_append_struct(&features2Chain, &privateDataFeatures);
-            }
-
             sVkEmulation->getPhysicalDeviceFeatures2Func(physdevs[i], &features2);
 
             deviceInfos[i].supportsSamplerYcbcrConversion =
@@ -1181,8 +1102,6 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
 
             deviceInfos[i].supportsNvidiaDeviceDiagnosticCheckpoints =
                 deviceDiagnosticsConfigFeatures.diagnosticsConfig == VK_TRUE;
-
-            deviceInfos[i].supportsPrivateData = (privateDataFeatures.privateData == VK_TRUE);
 
 #if defined(__QNX__)
             deviceInfos[i].supportsExternalMemoryImport =
@@ -1245,7 +1164,7 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
     }
 
     auto deviceVersion = sVkEmulation->deviceInfo.physdevProps.apiVersion;
-    INFO("Selecting Vulkan device: %s, Version: %d.%d.%d",
+    WARN("Selecting Vulkan device: %s, Version: %d.%d.%d",
          sVkEmulation->deviceInfo.physdevProps.deviceName, VK_VERSION_MAJOR(deviceVersion),
          VK_VERSION_MINOR(deviceVersion), VK_VERSION_PATCH(deviceVersion));
 
@@ -1309,7 +1228,7 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
     }
 
 #if defined(__APPLE__)
-    if (useMoltenVK) {
+    if (moltenVKSupported) {
         for (auto extension : moltenVkDeviceExtNames) {
             selectedDeviceExtensionNames_.emplace(extension);
         }
@@ -1431,11 +1350,11 @@ VkEmulation* createGlobalVkEmulation(VulkanDispatch* vk,
         }
 #else
         if (sVkEmulation->instanceSupportsMoltenVK) {
-            // We'll use vkGetMemoryMetalHandleEXT, no need to save into getMemoryHandleFunc
+            // vkExportMetalObjectsEXT will be used directly
             sVkEmulation->deviceInfo.getMemoryHandleFunc = nullptr;
-            if (!dvk->vkGetDeviceProcAddr(sVkEmulation->device, "vkGetMemoryMetalHandleEXT")) {
+            if (!dvk->vkGetDeviceProcAddr(sVkEmulation->device, "vkExportMetalObjectsEXT")) {
                 VK_EMU_INIT_RETURN_OR_ABORT_ON_ERROR(ABORT_REASON_OTHER,
-                                                     "Cannot find vkGetMemoryMetalHandleEXT");
+                                                     "Cannot find vkExportMetalObjectsEXT");
             }
         } else {
             // Use vkGetMemoryFdKHR
@@ -1721,25 +1640,30 @@ std::unique_ptr<gfxstream::DisplaySurface> createDisplaySurface(FBNativeWindowTy
 }
 
 #ifdef __APPLE__
-static MTLResource_id getMtlResourceFromVkDeviceMemory(VulkanDispatch* vk, VkDeviceMemory memory) {
-    if (memory == VK_NULL_HANDLE) {
-        WARN("Requested metal resource handle for null memory!");
-        return nullptr;
-    }
+static MTLBufferRef getMtlBufferFromVkDeviceMemory(VulkanDispatch* vk, VkDeviceMemory memory) {
+    VkExportMetalBufferInfoEXT exportMetalBufferInfo = {
+        VK_STRUCTURE_TYPE_EXPORT_METAL_BUFFER_INFO_EXT, nullptr, memory, VK_NULL_HANDLE};
+    VkExportMetalObjectsInfoEXT metalObjectsInfo = {VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,
+                                                    &exportMetalBufferInfo};
+    vk->vkExportMetalObjectsEXT(sVkEmulation->device, &metalObjectsInfo);
 
-    VkMemoryGetMetalHandleInfoEXT getMetalHandleInfo = {
-        VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT,
+    return exportMetalBufferInfo.mtlBuffer;
+}
+
+static MTLTextureRef getMtlTextureFromVkImage(VulkanDispatch* vk, VkImage image) {
+    VkExportMetalTextureInfoEXT exportMetalTextureInfo = {
+        VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT,
         nullptr,
-        memory,
-        VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT
-    };
+        image,
+        VK_NULL_HANDLE,
+        VK_NULL_HANDLE,
+        VK_IMAGE_ASPECT_PLANE_0_BIT,
+        VK_NULL_HANDLE};
+    VkExportMetalObjectsInfoEXT metalObjectsInfo = {VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,
+                                                    &exportMetalTextureInfo};
+    vk->vkExportMetalObjectsEXT(sVkEmulation->device, &metalObjectsInfo);
 
-    MTLResource_id outputHandle = nullptr;
-    vk->vkGetMemoryMetalHandleEXT(sVkEmulation->device, &getMetalHandleInfo, &outputHandle);
-    if (outputHandle == nullptr) {
-        ERR("vkGetMemoryMetalHandleEXT returned null");
-    }
-    return outputHandle;
+    return exportMetalTextureInfo.mtlTexture;
 }
 #endif
 
@@ -1751,7 +1675,7 @@ bool allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalMemoryInfo* in
     VkExportMemoryAllocateInfo exportAi = {
         .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
         .pNext = nullptr,
-        .handleTypes = getDefaultExternalMemoryHandleType(),
+        .handleTypes = VK_EXT_MEMORY_HANDLE_TYPE_BIT,
     };
 
     VkMemoryDedicatedAllocateInfo dedicatedAllocInfo = {
@@ -1770,15 +1694,24 @@ bool allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalMemoryInfo* in
 
     auto allocInfoChain = vk_make_chain_iterator(&allocInfo);
 
+#ifdef __APPLE__
+    // On MoltenVK, use metal objects to export metal handles
+    VkExportMetalObjectCreateInfoEXT metalBufferExport = {
+        VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT, nullptr,
+        VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT};
+#endif
 
     if (sVkEmulation->deviceInfo.supportsExternalMemoryExport && actuallyExternal) {
 #ifdef __APPLE__
         if (sVkEmulation->instanceSupportsMoltenVK) {
-            // Change handle type for metal resources
-            exportAi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+            // Change handle type to metal buffers
+            exportAi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_KHR;
+
+            // Append metal buffer export for getting metal handles for the allocation
+            vk_append_struct(&allocInfoChain, &metalBufferExport);
         }
 #endif
-        if (sVkEmulation->deviceInfo.supportsDmaBuf) {
+        if (sVkEmulation->deviceInfo.supportsDmaBuf && actuallyExternal) {
             exportAi.handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         }
 
@@ -1865,6 +1798,7 @@ bool allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalMemoryInfo* in
         return true;
     }
 
+    VkExternalMemoryHandleTypeFlagBits vkHandleType = VK_EXT_MEMORY_HANDLE_TYPE_BIT;
     uint32_t streamHandleType = 0;
     VkResult exportRes = VK_SUCCESS;
     bool validHandle = false;
@@ -1873,24 +1807,19 @@ bool allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalMemoryInfo* in
         VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
         0,
         info->memory,
-        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        vkHandleType,
     };
 
-    HANDLE exportHandle = NULL;
-    exportRes = sVkEmulation->deviceInfo.getMemoryHandleFunc(sVkEmulation->device,
-                                                             &getWin32HandleInfo, &exportHandle);
-    validHandle = (VK_SUCCESS == exportRes) && (NULL != exportHandle);
-    info->handleInfo = ExternalHandleInfo{
-        .handle = reinterpret_cast<ExternalHandleType>(exportHandle),
-        .streamHandleType = STREAM_MEM_HANDLE_TYPE_OPAQUE_WIN32,
-    };
-#else
-
-    bool opaqueFd = true;
-#if defined(__APPLE__)
+    exportRes = sVkEmulation->deviceInfo.getMemoryHandleFunc(
+        sVkEmulation->device, &getWin32HandleInfo, &info->externalHandle);
+    validHandle = (VK_EXT_MEMORY_HANDLE_INVALID != info->externalHandle);
+    info->streamHandleType = STREAM_MEM_HANDLE_TYPE_OPAQUE_WIN32;
+#elif !defined(__QNX__)
+    bool opaque_fd = true;
     if (sVkEmulation->instanceSupportsMoltenVK) {
-        opaqueFd = false;
-        info->externalMetalHandle = getMtlResourceFromVkDeviceMemory(vk, info->memory);
+        opaque_fd = false;
+#if defined(__APPLE__)
+        info->externalMetalHandle = getMtlBufferFromVkDeviceMemory(vk, info->memory);
         validHandle = (nullptr != info->externalMetalHandle);
         if (validHandle) {
             CFRetain(info->externalMetalHandle);
@@ -1898,16 +1827,14 @@ bool allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalMemoryInfo* in
         } else {
             exportRes = VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
-    }
 #endif
-
-    if (opaqueFd) {
-        uint32_t streamHandleType = STREAM_MEM_HANDLE_TYPE_OPAQUE_FD;
-        VkExternalMemoryHandleTypeFlagBits vkHandleType =
-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    }
+    if (opaque_fd) {
         if (sVkEmulation->deviceInfo.supportsDmaBuf) {
             vkHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-            streamHandleType = STREAM_MEM_HANDLE_TYPE_DMABUF;
+            info->streamHandleType = STREAM_MEM_HANDLE_TYPE_DMABUF;
+        } else {
+            info->streamHandleType = STREAM_MEM_HANDLE_TYPE_OPAQUE_FD;
         }
 
         VkMemoryGetFdInfoKHR getFdInfo = {
@@ -1916,14 +1843,9 @@ bool allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalMemoryInfo* in
             info->memory,
             vkHandleType,
         };
-        int exportFd = -1;
         exportRes = sVkEmulation->deviceInfo.getMemoryHandleFunc(sVkEmulation->device, &getFdInfo,
-                                                                 &exportFd);
-        validHandle = (VK_SUCCESS == exportRes) && (-1 != exportFd);
-        info->handleInfo = ExternalHandleInfo{
-            .handle = exportFd,
-            .streamHandleType = streamHandleType,
-        };
+                                                                 &info->externalHandle);
+        validHandle = (VK_EXT_MEMORY_HANDLE_INVALID != info->externalHandle);
     }
 #endif
 
@@ -1958,21 +1880,13 @@ void freeExternalMemoryLocked(VulkanDispatch* vk, VkEmulation::ExternalMemoryInf
 
     info->memory = VK_NULL_HANDLE;
 
-    if (info->handleInfo) {
+    if (info->externalHandle != VK_EXT_MEMORY_HANDLE_INVALID) {
 #ifdef _WIN32
-        CloseHandle(static_cast<HANDLE>(reinterpret_cast<void*>(info->handleInfo->handle)));
-#else
-        switch (info->handleInfo->streamHandleType) {
-            case STREAM_MEM_HANDLE_TYPE_OPAQUE_FD:
-            case STREAM_MEM_HANDLE_TYPE_DMABUF:
-                close(info->handleInfo->handle);
-                break;
-            case STREAM_MEM_HANDLE_TYPE_SCREEN_BUFFER_QNX:
-            default:
-                break;
-        }
+        CloseHandle(info->externalHandle);
+#elif !defined(__QNX__)
+        close(info->externalHandle);
 #endif
-        info->handleInfo = std::nullopt;
+        info->externalHandle = VK_EXT_MEMORY_HANDLE_INVALID;
     }
 
 #if defined(__APPLE__)
@@ -1983,60 +1897,48 @@ void freeExternalMemoryLocked(VulkanDispatch* vk, VkEmulation::ExternalMemoryInf
 }
 
 bool importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice,
-                          const VkEmulation::ExternalMemoryInfo* info,
-                          VkMemoryDedicatedAllocateInfo* dedicatedAllocInfoPtr,
-                          VkDeviceMemory* out) {
+                          const VkEmulation::ExternalMemoryInfo* info, VkDeviceMemory* out) {
     const void* importInfoPtr = nullptr;
-    auto handleInfo = info->handleInfo;
-    if (!handleInfo) {
-        ERR("importExternalMemory: External handle info is not available to be imported for the "
-            "memory allocation");
-        return false;
-    }
 #ifdef _WIN32
     VkImportMemoryWin32HandleInfoKHR importInfo = {
         VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
-        dedicatedAllocInfoPtr,
-        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
-        static_cast<HANDLE>(reinterpret_cast<void*>(handleInfo->handle)),
+        0,
+        VK_EXT_MEMORY_HANDLE_TYPE_BIT,
+        info->externalHandle,
         0,
     };
     importInfoPtr = &importInfo;
 #elif defined(__QNX__)
     VkImportScreenBufferInfoQNX importInfo = {
         VK_STRUCTURE_TYPE_IMPORT_SCREEN_BUFFER_INFO_QNX,
-        dedicatedAllocInfoPtr,
-        static_cast<screen_buffer_t>(reinterpret_cast<void*>(handleInfo->handle)),
+        NULL,
+        info->externalHandle,
     };
     importInfoPtr = &importInfo;
-#elif defined(__APPLE__)
-    VkImportMemoryMetalHandleInfoEXT importInfoMetalInfo = {
-        VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT, dedicatedAllocInfoPtr,
-        VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT, nullptr};
-    if (sVkEmulation->instanceSupportsMoltenVK) {
-        importInfoMetalInfo.handle = info->externalMetalHandle;
-        importInfoPtr = &importInfoMetalInfo;
-    }
-#endif
-
+#else
     VkImportMemoryFdInfoKHR importInfoFd = {
         VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-        dedicatedAllocInfoPtr,
-        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-        -1,
+        0,
+        VK_EXT_MEMORY_HANDLE_TYPE_BIT,
+        VK_EXT_MEMORY_HANDLE_INVALID,
     };
-    if (!importInfoPtr) {
-        auto dupHandle = dupExternalMemory(*handleInfo);
-        if (!dupHandle) {
-            ERR("importExternalMemory: Failed to duplicate handleInfo.handle: 0x%x, "
-                "streamHandleType: %d",
-                handleInfo->handle, handleInfo->streamHandleType);
-            return false;
-        }
-        importInfoFd.fd = dupHandle->handle;
+
+#ifdef __APPLE__
+    VkImportMetalBufferInfoEXT importInfoMetalBuffer = {
+        VK_STRUCTURE_TYPE_IMPORT_METAL_BUFFER_INFO_EXT,
+        0,
+        nullptr,
+    };
+    if (sVkEmulation->instanceSupportsMoltenVK) {
+        importInfoMetalBuffer.mtlBuffer = info->externalMetalHandle;
+        importInfoPtr = &importInfoMetalBuffer;
+    } else
+#endif
+    {
+        importInfoFd.fd = dupExternalMemory(info->externalHandle);
         importInfoPtr = &importInfoFd;
     }
-
+#endif
     VkMemoryAllocateInfo allocInfo = {
         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         importInfoPtr,
@@ -2048,6 +1950,74 @@ bool importExternalMemory(VulkanDispatch* vk, VkDevice targetDevice,
 
     if (res != VK_SUCCESS) {
         ERR("importExternalMemory: Failed with %s", string_VkResult(res));
+        return false;
+    }
+
+    return true;
+}
+
+bool importExternalMemoryDedicatedImage(VulkanDispatch* vk, VkDevice targetDevice,
+                                        const VkEmulation::ExternalMemoryInfo* info, VkImage image,
+                                        VkDeviceMemory* out) {
+    VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        0,
+        image,
+        VK_NULL_HANDLE,
+    };
+
+    const void* importInfoPtr = nullptr;
+#ifdef _WIN32
+    VkImportMemoryWin32HandleInfoKHR importInfo = {
+        VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+        &dedicatedInfo,
+        VK_EXT_MEMORY_HANDLE_TYPE_BIT,
+        info->externalHandle,
+        0,
+    };
+    importInfoPtr = &importInfo;
+#elif defined(__QNX__)
+    VkImportScreenBufferInfoQNX importInfo = {
+        VK_STRUCTURE_TYPE_IMPORT_SCREEN_BUFFER_INFO_QNX,
+        &dedicatedInfo,
+        info->externalHandle,
+    };
+    importInfoPtr = &importInfo;
+#else
+    VkImportMemoryFdInfoKHR importInfoFd = {
+        VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        &dedicatedInfo,
+        VK_EXT_MEMORY_HANDLE_TYPE_BIT,
+        -1,
+    };
+
+#ifdef __APPLE__
+    VkImportMetalBufferInfoEXT importInfoMetalBuffer = {
+        VK_STRUCTURE_TYPE_IMPORT_METAL_BUFFER_INFO_EXT,
+        &dedicatedInfo,
+        nullptr,
+    };
+    if (sVkEmulation->instanceSupportsMoltenVK) {
+        importInfoMetalBuffer.mtlBuffer = info->externalMetalHandle;
+        importInfoPtr = &importInfoMetalBuffer;
+    } else
+#endif
+    {
+        importInfoFd.fd = dupExternalMemory(info->externalHandle);
+        importInfoPtr = &importInfoFd;
+    }
+#endif
+    VkMemoryAllocateInfo allocInfo = {
+        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        importInfoPtr,
+        info->size,
+        info->typeIndex,
+    };
+
+    VkResult res = vk->vkAllocateMemory(targetDevice, &allocInfo, nullptr, out);
+
+    if (res != VK_SUCCESS) {
+        ERR("importExternalMemoryDedicatedImage: Failed with %s", string_VkResult(res));
         return false;
     }
 
@@ -2234,7 +2204,7 @@ static std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfo_l
         }
     }
     if (!maybeImageSupportInfo) {
-        ERR("Format %s [%d] is not supported.", string_VkFormat(format), format);
+        ERR("Format %s is not supported.", string_VkFormat(format));
         return nullptr;
     }
     const VkEmulation::ImageSupportInfo& imageSupportInfo = *maybeImageSupportInfo;
@@ -2299,10 +2269,11 @@ std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfo(VkFormat
     return generateColorBufferVkImageCreateInfo_locked(format, width, height, tiling);
 }
 
-static bool updateExternalMemoryInfo(std::optional<ExternalHandleInfo> extMemHandleInfo,
+static bool updateExternalMemoryInfo(VK_EXT_MEMORY_HANDLE extMemHandle,
                                      const VkMemoryRequirements* pMemReqs,
                                      VkEmulation::ExternalMemoryInfo* pInfo) {
-    pInfo->handleInfo = extMemHandleInfo;
+    // Set externalHandle on the output info
+    pInfo->externalHandle = extMemHandle;
     pInfo->dedicatedAllocation = true;
 
 #if defined(__QNX__)
@@ -2311,8 +2282,8 @@ static bool updateExternalMemoryInfo(std::optional<ExternalHandleInfo> extMemHan
         0,
     };
     auto vk = sVkEmulation->dvk;
-    VkResult queryRes = vk->vkGetScreenBufferPropertiesQNX(
-        sVkEmulation->device, (screen_buffer_t)extMemHandleInfo->handle, &screenBufferProps);
+    VkResult queryRes =
+        vk->vkGetScreenBufferPropertiesQNX(sVkEmulation->device, extMemHandle, &screenBufferProps);
     if (VK_SUCCESS != queryRes) {
         ERR("Failed to get QNX Screen Buffer properties, VK error: %s", string_VkResult(queryRes));
         return false;
@@ -2329,14 +2300,6 @@ static bool updateExternalMemoryInfo(std::optional<ExternalHandleInfo> extMemHan
     }
     // Use the actual allocationSize for VkDeviceMemory object creation
     pInfo->size = screenBufferProps.allocationSize;
-#endif
-
-#ifdef __APPLE__
-    // importExtMemoryHandleToVkColorBuffer is not supported with MoltenVK
-    if (sVkEmulation->instanceSupportsMoltenVK) {
-        WARN("Unexpected call to updateExternalMemoryInfo!");
-        pInfo->externalMetalHandle = nullptr;
-    }
 #endif
 
     return true;
@@ -2359,7 +2322,7 @@ static bool updateExternalMemoryInfo(std::optional<ExternalHandleInfo> extMemHan
 // to begin with, via filtering from the host.
 
 bool initializeVkColorBufferLocked(
-    uint32_t colorBufferHandle, std::optional<ExternalHandleInfo> extMemHandleInfo = std::nullopt) {
+    uint32_t colorBufferHandle, VK_EXT_MEMORY_HANDLE extMemHandle = VK_EXT_MEMORY_HANDLE_INVALID) {
     auto infoPtr = android::base::find(sVkEmulation->colorBuffers, colorBufferHandle);
     // Not initialized
     if (!infoPtr) {
@@ -2376,8 +2339,9 @@ bool initializeVkColorBufferLocked(
         return false;
     }
 
-    if (extMemHandleInfo && !sVkEmulation->deviceInfo.supportsExternalMemoryImport) {
-        ERR("Failed to initialize Vk ColorBuffer -- extMemHandleInfo provided, but device does "
+    const bool extMemImport = (VK_EXT_MEMORY_HANDLE_INVALID != extMemHandle);
+    if (extMemImport && !sVkEmulation->deviceInfo.supportsExternalMemoryImport) {
+        ERR("Failed to initialize Vk ColorBuffer -- extMemHandle provided, but device does "
             "not support externalMemoryImport");
         return false;
     }
@@ -2423,18 +2387,24 @@ bool initializeVkColorBufferLocked(
     VkExternalMemoryImageCreateInfo extImageCi = {
         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
         0,
-        getDefaultExternalMemoryHandleType(),
+        VK_EXT_MEMORY_HANDLE_TYPE_BIT,
     };
 #if defined(__APPLE__)
+    VkExportMetalObjectCreateInfoEXT metalImageExportCI = {
+        VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT, nullptr,
+        VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT};
+
     if (sVkEmulation->instanceSupportsMoltenVK) {
         // Using a different handle type when in MoltenVK mode
-        extImageCi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+        extImageCi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_KHR;
+
+        extImageCi.pNext = &metalImageExportCI;
     }
 #endif
 
     VkExternalMemoryImageCreateInfo* extImageCiPtr = nullptr;
 
-    if (extMemHandleInfo || sVkEmulation->deviceInfo.supportsExternalMemoryExport) {
+    if (extMemImport || sVkEmulation->deviceInfo.supportsExternalMemoryExport) {
         extImageCiPtr = &extImageCi;
     }
 
@@ -2481,39 +2451,31 @@ bool initializeVkColorBufferLocked(
     infoPtr->memory.typeIndex =
         getValidMemoryTypeIndex(infoPtr->memReqs.memoryTypeBits, infoPtr->memoryProperty);
 
-    const VkFormat imageVkFormat = infoPtr->imageCreateInfoShallow.format;
     VERBOSE(
-        "ColorBuffer %d, dimensions: %dx%d, format: %s, "
+        "ColorBuffer %d, "
         "allocation size and type index: %lu, %d, "
         "allocated memory property: %d, "
         "requested memory property: %d",
-        colorBufferHandle, infoPtr->width, infoPtr->height,
-        string_VkFormat(imageVkFormat),
-        infoPtr->memory.size, infoPtr->memory.typeIndex,
+        colorBufferHandle, infoPtr->memory.size, infoPtr->memory.typeIndex,
         sVkEmulation->deviceInfo.memProps.memoryTypes[infoPtr->memory.typeIndex].propertyFlags,
         infoPtr->memoryProperty);
 
     Optional<VkImage> dedicatedImage = useDedicated ? Optional<VkImage>(infoPtr->image) : kNullopt;
-    if (extMemHandleInfo) {
-        if (!updateExternalMemoryInfo(extMemHandleInfo, &infoPtr->memReqs, &infoPtr->memory)) {
+    if (VK_EXT_MEMORY_HANDLE_INVALID != extMemHandle) {
+        if (!updateExternalMemoryInfo(extMemHandle, &infoPtr->memReqs, &infoPtr->memory)) {
             ERR("Failed to update external memory info for ColorBuffer: %d\n", colorBufferHandle);
             return false;
         }
-        VkMemoryDedicatedAllocateInfo dedicatedInfo = {
-            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            nullptr,
-            VK_NULL_HANDLE,
-            VK_NULL_HANDLE,
-        };
-        VkMemoryDedicatedAllocateInfo* dedicatedInfoPtr = nullptr;
         if (useDedicated) {
-            dedicatedInfo.image = *dedicatedImage;
-            dedicatedInfoPtr = &dedicatedInfo;
-        }
-        if (!importExternalMemory(vk, sVkEmulation->device, &infoPtr->memory, dedicatedInfoPtr,
-                                  &infoPtr->memory.memory)) {
-            ERR("Failed to import external memory for colorBuffer: %d %s\n",
-                dedicatedInfoPtr ? "(dedicated)" : "");
+            if (!importExternalMemoryDedicatedImage(vk, sVkEmulation->device, &infoPtr->memory,
+                                                    *dedicatedImage, &infoPtr->memory.memory)) {
+                ERR("Failed to import external memory with dedicated Image for colorBuffer: %d\n",
+                    colorBufferHandle);
+                return false;
+            }
+        } else if (!importExternalMemory(vk, sVkEmulation->device, &infoPtr->memory,
+                                         &infoPtr->memory.memory)) {
+            ERR("Failed to import external memory for colorBuffer: %d\n", colorBufferHandle);
             return false;
         }
 
@@ -2544,43 +2506,13 @@ bool initializeVkColorBufferLocked(
         return false;
     }
 
-    VkSamplerYcbcrConversionInfo ycbcrInfo = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
-                                              nullptr, VK_NULL_HANDLE};
-    const bool addConversion = formatRequiresYcbcrConversion(imageVkFormat);
-    if (addConversion) {
-        VkSamplerYcbcrConversionCreateInfo ycbcrCreateInfo = {
-            VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
-            nullptr,
-            imageVkFormat,
-            VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY,
-            VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
-            {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-             VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
-            VK_CHROMA_LOCATION_MIDPOINT,
-            VK_CHROMA_LOCATION_MIDPOINT,
-            VK_FILTER_NEAREST,
-            VK_FALSE};
-
-        createRes = vk->vkCreateSamplerYcbcrConversion(sVkEmulation->device, &ycbcrCreateInfo,
-                                                       nullptr, &infoPtr->ycbcrConversion);
-        if (createRes != VK_SUCCESS) {
-            VERBOSE(
-                "Failed to create Vulkan ycbcrConversion for ColorBuffer %d with format %s [%d], "
-                "Error: %s",
-                colorBufferHandle, string_VkFormat(imageVkFormat), imageVkFormat,
-                string_VkResult(createRes));
-            return false;
-        }
-        ycbcrInfo.conversion = infoPtr->ycbcrConversion;
-    }
-
     const VkImageViewCreateInfo imageViewCi = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .pNext = addConversion ? &ycbcrInfo : nullptr,
+        .pNext = nullptr,
         .flags = 0,
         .image = infoPtr->image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = imageVkFormat,
+        .format = infoPtr->imageCreateInfoShallow.format,
         .components =
             {
                 .r = VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -2604,6 +2536,14 @@ bool initializeVkColorBufferLocked(
                 colorBufferHandle, string_VkResult(createRes));
         return false;
     }
+
+#if defined(__APPLE__)
+    if (sVkEmulation->instanceSupportsMoltenVK) {
+        // Retrieve metal texture for this image
+        infoPtr->mtlTexture = getMtlTextureFromVkImage(vk, infoPtr->image);
+        CFRetain(infoPtr->mtlTexture);
+    }
+#endif
 
     sVkEmulation->debugUtilsHelper.addDebugLabel(infoPtr->image, "ColorBuffer:%d",
                                                  colorBufferHandle);
@@ -2717,27 +2657,21 @@ std::optional<VkColorBufferMemoryExport> exportColorBufferMemory(uint32_t colorB
         return std::nullopt;
     }
 
-    auto handleInfo = info->memory.handleInfo;
-    if (!handleInfo) {
-        ERR("Could not export ColorBuffer memory, no external handle info available");
-        return std::nullopt;
-    }
-
-    auto dupHandle = dupExternalMemory(*handleInfo);
-    if (!dupHandle) {
-        ERR("Could not dup external memory handle: 0x%x, with handleType: %d", handleInfo->handle,
-            handleInfo->streamHandleType);
-        return std::nullopt;
-    }
+#if !defined(__QNX__)
+    ManagedDescriptor descriptor(dupExternalMemory(info->memory.externalHandle));
 
     info->glExported = true;
 
     return VkColorBufferMemoryExport{
-        .handleInfo = *dupHandle,
+        .descriptor = std::move(descriptor),
         .size = info->memory.size,
+        .streamHandleType = info->memory.streamHandleType,
         .linearTiling = info->imageCreateInfoShallow.tiling == VK_IMAGE_TILING_LINEAR,
         .dedicatedAllocation = info->memory.dedicatedAllocation,
     };
+#else
+    return std::nullopt;
+#endif
 }
 
 bool teardownVkColorBufferLocked(uint32_t colorBufferHandle) {
@@ -2756,9 +2690,14 @@ bool teardownVkColorBufferLocked(uint32_t colorBufferHandle) {
             VK_CHECK(vk->vkQueueWaitIdle(sVkEmulation->queue));
         }
         vk->vkDestroyImageView(sVkEmulation->device, info.imageView, nullptr);
-        vk->vkDestroySamplerYcbcrConversion(sVkEmulation->device, info.ycbcrConversion, nullptr);
         vk->vkDestroyImage(sVkEmulation->device, info.image, nullptr);
         freeExternalMemoryLocked(vk, &info.memory);
+
+#ifdef __APPLE__
+        if (info.mtlTexture) {
+            CFRelease(info.mtlTexture);
+        }
+#endif
     }
 
     sVkEmulation->colorBuffers.erase(colorBufferHandle);
@@ -2773,16 +2712,19 @@ bool teardownVkColorBuffer(uint32_t colorBufferHandle) {
     return teardownVkColorBufferLocked(colorBufferHandle);
 }
 
-bool importExtMemoryHandleToVkColorBuffer(uint32_t colorBufferHandle,
-                                          ExternalHandleInfo extMemHandleInfo) {
+bool importExtMemoryHandleToVkColorBuffer(uint32_t colorBufferHandle, uint32_t type,
+                                          VK_EXT_MEMORY_HANDLE extMemHandle) {
     if (!sVkEmulation || !sVkEmulation->live) {
         GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "VkEmulation not available.";
+    }
+    if (VK_EXT_MEMORY_HANDLE_INVALID == extMemHandle) {
+        return false;
     }
 
     AutoLock lock(sVkEmulationLock);
     // Initialize the colorBuffer with the external memory handle
     // Note that this will fail if the colorBuffer memory was previously initialized.
-    return initializeVkColorBufferLocked(colorBufferHandle, extMemHandleInfo);
+    return initializeVkColorBufferLocked(colorBufferHandle, extMemHandle);
 }
 
 VkEmulation::ColorBufferInfo getColorBufferInfo(uint32_t colorBufferHandle) {
@@ -2861,7 +2803,7 @@ bool readColorBufferToBytes(uint32_t colorBufferHandle, std::vector<uint8_t>* by
 
     result = readColorBufferToBytesLocked(
         colorBufferHandle, 0, 0, colorBufferInfo->imageCreateInfoShallow.extent.width,
-        colorBufferInfo->imageCreateInfoShallow.extent.height, bytes->data(), bytes->size());
+        colorBufferInfo->imageCreateInfoShallow.extent.height, bytes->data());
     if (!result) {
         ERR("Failed to read from ColorBuffer:%d, failed to get read size.", colorBufferHandle);
         return false;
@@ -2871,18 +2813,18 @@ bool readColorBufferToBytes(uint32_t colorBufferHandle, std::vector<uint8_t>* by
 }
 
 bool readColorBufferToBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
-                            uint32_t h, void* outPixels, uint64_t outPixelsSize) {
+                            uint32_t h, void* outPixels) {
     if (!sVkEmulation || !sVkEmulation->live) {
         ERR("VkEmulation not available.");
         return false;
     }
 
     AutoLock lock(sVkEmulationLock);
-    return readColorBufferToBytesLocked(colorBufferHandle, x, y, w, h, outPixels, outPixelsSize);
+    return readColorBufferToBytesLocked(colorBufferHandle, x, y, w, h, outPixels);
 }
 
 bool readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
-                                  uint32_t h, void* outPixels, uint64_t outPixelsSize) {
+                                  uint32_t h, void* outPixels) {
     if (!sVkEmulation || !sVkEmulation->live) {
         ERR("VkEmulation not available.");
         return false;
@@ -3025,18 +2967,9 @@ bool readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint32_t x, uint32
     }
 
     static constexpr uint64_t ANB_MAX_WAIT_NS = 5ULL * 1000ULL * 1000ULL * 1000ULL;
-    VkResult waitRes = vk->vkWaitForFences(
-        sVkEmulation->device, 1, &sVkEmulation->commandBufferFence, VK_TRUE, ANB_MAX_WAIT_NS);
-    if (waitRes == VK_TIMEOUT) {
-        // Give a warning and try once more on a timeout error
-        ERR("readColorBufferToBytesLocked vkWaitForFences failed with timeout error "
-            "(cb:%d, x:%d, y:%d, w:%d, h:%d, bufferCopySize:%llu), retrying...",
-            colorBufferHandle, x, y, w, h, bufferCopySize);
-        waitRes = vk->vkWaitForFences(sVkEmulation->device, 1, &sVkEmulation->commandBufferFence,
-                                      VK_TRUE, ANB_MAX_WAIT_NS*2);
-    }
 
-    VK_CHECK(waitRes);
+    VK_CHECK(vk->vkWaitForFences(sVkEmulation->device, 1, &sVkEmulation->commandBufferFence,
+                                 VK_TRUE, ANB_MAX_WAIT_NS));
 
     VK_CHECK(vk->vkResetFences(sVkEmulation->device, 1, &sVkEmulation->commandBufferFence));
 
@@ -3051,12 +2984,6 @@ bool readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint32_t x, uint32
     VK_CHECK(vk->vkInvalidateMappedMemoryRanges(sVkEmulation->device, 1, &toInvalidate));
 
     const auto* stagingBufferPtr = sVkEmulation->staging.memory.mappedPtr;
-    if (bufferCopySize > outPixelsSize) {
-        ERR("Invalid buffer size for readColorBufferToBytes operation."
-            "Required: %llu, Actual: %llu",
-            bufferCopySize, outPixelsSize);
-        bufferCopySize = outPixelsSize;
-    }
     std::memcpy(outPixels, stagingBufferPtr, bufferCopySize);
 
     return true;
@@ -3298,28 +3225,23 @@ static bool updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, uint32_
     return true;
 }
 
-std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(uint32_t colorBufferHandle) {
-    if (!sVkEmulation || !sVkEmulation->live) return std::nullopt;
+VK_EXT_MEMORY_HANDLE getColorBufferExtMemoryHandle(uint32_t colorBuffer) {
+    if (!sVkEmulation || !sVkEmulation->live) return VK_EXT_MEMORY_HANDLE_INVALID;
 
     AutoLock lock(sVkEmulationLock);
 
-    auto infoPtr = android::base::find(sVkEmulation->colorBuffers, colorBufferHandle);
+    auto infoPtr = android::base::find(sVkEmulation->colorBuffers, colorBuffer);
 
     if (!infoPtr) {
-        return std::nullopt;
+        // Color buffer not found; this is usually OK.
+        return VK_EXT_MEMORY_HANDLE_INVALID;
     }
 
-    auto handleInfo = infoPtr->memory.handleInfo;
-    if (!handleInfo) {
-        ERR("Could not dup ColorBuffer external memory handle, no external handle info available");
-        return std::nullopt;
-    }
-
-    return dupExternalMemory(*handleInfo);
+    return infoPtr->memory.externalHandle;
 }
 
 #ifdef __APPLE__
-MTLResource_id getColorBufferMetalMemoryHandle(uint32_t colorBuffer) {
+MTLBufferRef getColorBufferMetalMemoryHandle(uint32_t colorBuffer) {
     if (!sVkEmulation || !sVkEmulation->live) return nullptr;
 
     AutoLock lock(sVkEmulationLock);
@@ -3334,7 +3256,23 @@ MTLResource_id getColorBufferMetalMemoryHandle(uint32_t colorBuffer) {
     return infoPtr->memory.externalMetalHandle;
 }
 
-// TODO0(b/351765838): Temporary function for MoltenVK
+MTLTextureRef getColorBufferMTLTexture(uint32_t colorBufferHandle) {
+    if (!sVkEmulation || !sVkEmulation->live) return nullptr;
+
+    AutoLock lock(sVkEmulationLock);
+
+    auto infoPtr = android::base::find(sVkEmulation->colorBuffers, colorBufferHandle);
+
+    if (!infoPtr) {
+        // Color buffer not found; this is usually OK.
+        return nullptr;
+    }
+
+    CFRetain(infoPtr->mtlTexture);
+    return infoPtr->mtlTexture;
+}
+
+// TODO(b/333460957): Temporary function for MoltenVK
 VkImage getColorBufferVkImage(uint32_t colorBufferHandle) {
     if (!sVkEmulation || !sVkEmulation->live) return nullptr;
 
@@ -3482,9 +3420,8 @@ bool setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulkanOnly, uint32
     VkExternalMemoryBufferCreateInfo extBufferCi = {
         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         0,
-        getDefaultExternalMemoryHandleType(),
+        VK_EXT_MEMORY_HANDLE_TYPE_BIT,
     };
-
     void* extBufferCiPtr = nullptr;
     if (sVkEmulation->deviceInfo.supportsExternalMemoryImport ||
         sVkEmulation->deviceInfo.supportsExternalMemoryExport) {
@@ -3609,27 +3546,24 @@ bool teardownVkBuffer(uint32_t bufferHandle) {
     return true;
 }
 
-std::optional<ExternalHandleInfo> dupBufferExtMemoryHandle(uint32_t bufferHandle) {
-    if (!sVkEmulation || !sVkEmulation->live) return std::nullopt;
+VK_EXT_MEMORY_HANDLE getBufferExtMemoryHandle(uint32_t bufferHandle,
+                                              uint32_t* outStreamHandleType) {
+    if (!sVkEmulation || !sVkEmulation->live) return VK_EXT_MEMORY_HANDLE_INVALID;
 
     AutoLock lock(sVkEmulationLock);
 
     auto infoPtr = android::base::find(sVkEmulation->buffers, bufferHandle);
     if (!infoPtr) {
-        return std::nullopt;
+        // Color buffer not found; this is usually OK.
+        return VK_EXT_MEMORY_HANDLE_INVALID;
     }
 
-    auto handleInfo = infoPtr->memory.handleInfo;
-    if (!handleInfo) {
-        ERR("Could not dup Buffer external memory handle, no external handle info available");
-        return std::nullopt;
-    }
-
-    return dupExternalMemory(*handleInfo);
+    *outStreamHandleType = infoPtr->memory.streamHandleType;
+    return infoPtr->memory.externalHandle;
 }
 
 #ifdef __APPLE__
-MTLResource_id getBufferMetalMemoryHandle(uint32_t bufferHandle) {
+MTLBufferRef getBufferMetalMemoryHandle(uint32_t bufferHandle) {
     if (!sVkEmulation || !sVkEmulation->live) return nullptr;
 
     AutoLock lock(sVkEmulationLock);
@@ -3843,20 +3777,26 @@ VkExternalMemoryHandleTypeFlags transformExternalMemoryHandleTypeFlags_tohost(
     if (bits & VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
         res &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
 
-        VkExternalMemoryHandleTypeFlagBits handleTypeNeeded = getDefaultExternalMemoryHandleType();
+        VkExternalMemoryHandleTypeFlagBits handleTypeNeeded = VK_EXT_MEMORY_HANDLE_TYPE_BIT;
+#if defined(__APPLE__)
+        if (sVkEmulation->instanceSupportsMoltenVK) {
+            // Using a different handle type when in MoltenVK mode
+            handleTypeNeeded = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_KHR;
+        }
+#endif
         res |= handleTypeNeeded;
     }
 
     if (bits & VK_EXTERNAL_MEMORY_HANDLE_TYPE_ZIRCON_VMO_BIT_FUCHSIA) {
         res &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_ZIRCON_VMO_BIT_FUCHSIA;
-        res |= getDefaultExternalMemoryHandleType();
+        res |= VK_EXT_MEMORY_HANDLE_TYPE_BIT;
     }
 
 #if defined(__QNX__)
     // QNX only: Replace DMA_BUF_BIT_EXT with SCREEN_BUFFER_BIT_QNX for host calls
     if (bits & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
         res &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-        res |= getDefaultExternalMemoryHandleType();
+        res |= VK_EXT_MEMORY_HANDLE_TYPE_BIT;
     }
 #endif
 
@@ -3868,11 +3808,11 @@ VkExternalMemoryHandleTypeFlags transformExternalMemoryHandleTypeFlags_fromhost(
     VkExternalMemoryHandleTypeFlags wantedGuestHandleType) {
     VkExternalMemoryHandleTypeFlags res = hostBits;
 
-    VkExternalMemoryHandleTypeFlagBits handleTypeUsed = getDefaultExternalMemoryHandleType();
+    VkExternalMemoryHandleTypeFlagBits handleTypeUsed = VK_EXT_MEMORY_HANDLE_TYPE_BIT;
 #if defined(__APPLE__)
     if (sVkEmulation->instanceSupportsMoltenVK) {
         // Using a different handle type when in MoltenVK mode
-        handleTypeUsed = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
+        handleTypeUsed = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_KHR;
     }
 #endif
     if ((res & handleTypeUsed) == handleTypeUsed) {

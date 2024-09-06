@@ -18,13 +18,14 @@
 #include <functional>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <variant>
 
+#include "aemu/base/synchronization/Lock.h"
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
+#include "render-utils/virtio_gpu_ops.h"
 
 typedef uint32_t VirtioGpuCtxId;
 typedef uint8_t VirtioGpuRingIdx;
@@ -79,47 +80,40 @@ class VirtioGpuTimelines {
     using FenceId = uint64_t;
     using Ring = VirtioGpuRing;
     using TaskId = uint64_t;
-    using FenceCompletionCallback = std::function<void(const Ring&, FenceId)>;
-
-    static std::unique_ptr<VirtioGpuTimelines> create(FenceCompletionCallback callback);
 
     TaskId enqueueTask(const Ring&);
-    void enqueueFence(const Ring&, FenceId);
+    void enqueueFence(const Ring&, FenceId, FenceCompletionCallback);
     void notifyTaskCompletion(TaskId);
     void poll();
+    static std::unique_ptr<VirtioGpuTimelines> create(bool withAsyncCallback);
 
    private:
-    VirtioGpuTimelines(FenceCompletionCallback callback);
-
+    VirtioGpuTimelines(bool withAsyncCallback);
+    struct Fence {
+        FenceId mId;
+        FenceCompletionCallback mCompletionCallback;
+        Fence(FenceId id, FenceCompletionCallback completionCallback)
+            : mId(id), mCompletionCallback(std::move(completionCallback)) {}
+    };
     struct Task {
         TaskId mId;
         Ring mRing;
-        uint64_t mTraceId;
         std::atomic_bool mHasCompleted;
-        Task(TaskId id, const Ring& ring, uint64_t traceId)
-            : mId(id), mRing(ring), mTraceId(traceId), mHasCompleted(false) {}
+        Task(TaskId id, const Ring& ring) : mId(id), mRing(ring), mHasCompleted(false) {}
     };
-
-    using TimelineItem = std::variant<FenceId, std::shared_ptr<Task>>;
-    struct Timeline {
-        uint64_t mTraceTrackId;
-        std::list<TimelineItem> mQueue;
-    };
-
-    Timeline& GetOrCreateTimelineLocked(const Ring& ring);
-
-    // Go over the timeline, signal any fences without pending tasks, and remove
-    // timeline items that are no longer needed.
-    void poll_locked(const Ring&);
-
+    using TimelineItem =
+        std::variant<std::unique_ptr<Fence>, std::shared_ptr<Task>>;
+    android::base::Lock mLock;
     std::atomic<TaskId> mNextId;
-    FenceCompletionCallback mFenceCompletionCallback;
-    std::mutex mTimelinesMutex;
     // The mTaskIdToTask cache must be destroyed after the actual owner of Task,
     // mTimelineQueues, is destroyed, because the deleter of Task will
     // automatically remove the entry in mTaskIdToTask.
     std::unordered_map<TaskId, std::weak_ptr<Task>> mTaskIdToTask;
-    std::unordered_map<Ring, Timeline> mTimelineQueues;
+    std::unordered_map<Ring, std::list<TimelineItem>> mTimelineQueues;
+    const bool mWithAsyncCallback;
+    // Go over the timeline, signal any fences without pending tasks, and remove
+    // timeline items that are no longer needed.
+    void poll_locked(const Ring&);
 };
 
 #endif  // VIRTIO_GPU_TIMELINES_H

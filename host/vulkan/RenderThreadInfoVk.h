@@ -18,7 +18,6 @@
 #include <string>
 
 #include "VkDecoder.h"
-#include "aemu/base/files/Stream.h"
 
 namespace gfxstream {
 namespace vk {
@@ -35,10 +34,7 @@ struct RenderThreadInfoVk {
     // Return the current thread's instance, if any, or NULL.
     static RenderThreadInfoVk* get();
 
-    void onSave(android::base::Stream* stream);
-    bool onLoad(android::base::Stream* stream);
-
-    uint32_t ctx_id = 0;
+    uint32_t ctx_id;
     VkDecoder m_vkDec;
 };
 

@@ -34,13 +34,12 @@ class ColorBufferVk {
     ~ColorBufferVk();
 
     bool readToBytes(std::vector<uint8_t>* outBytes);
-    bool readToBytes(uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* outBytes,
-                     uint64_t outBytesSize);
+    bool readToBytes(uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* outBytes);
 
     bool updateFromBytes(const std::vector<uint8_t>& bytes);
     bool updateFromBytes(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* bytes);
 
-    bool importExtMemoryHandle(void* extMemHandle, uint32_t extMemStreamHandleType);
+    bool importExtMemoryHandle(void* nativeResource, uint32_t type, bool preserveContent);
 
     void onSave(android::base::Stream* stream);
 

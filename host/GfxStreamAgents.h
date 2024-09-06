@@ -26,13 +26,13 @@ namespace emulation {
 // access to additional agents.
 class GfxStreamGraphicsAgentFactory : public GraphicsAgentFactory {
 public:
-    const QAndroidVmOperations* android_get_QAndroidVmOperations()
+    const QAndroidVmOperations* const android_get_QAndroidVmOperations()
             const override;
 
-    const QAndroidMultiDisplayAgent*
+    const QAndroidMultiDisplayAgent* const
     android_get_QAndroidMultiDisplayAgent() const override;
 
-    const QAndroidEmulatorWindowAgent*
+    const QAndroidEmulatorWindowAgent* const
     android_get_QAndroidEmulatorWindowAgent() const override;
 };
 

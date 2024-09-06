@@ -52,7 +52,7 @@
 #include "gl/gles2_dec/gles2_dec.h"
 #include "gl/glestranslator/EGL/EglGlobalInfo.h"
 #endif
-#include "gfxstream/host/Tracing.h"
+
 #include "host-common/GfxstreamFatalError.h"
 #include "host-common/crash_reporter.h"
 #include "host-common/feature_control.h"
@@ -69,6 +69,7 @@
 namespace gfxstream {
 
 using android::base::AutoLock;
+using android::base::ManagedDescriptor;
 using android::base::MetricEventVulkanOutOfMemory;
 using android::base::Stream;
 using android::base::WorkerProcessingResult;
@@ -274,7 +275,6 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     MaybeIncreaseFileDescriptorSoftLimit();
 
     android::base::initializeTracing();
-    gfxstream::host::InitializeTracing();
 
     //
     // allocate space for the FrameBuffer object
@@ -285,8 +285,6 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
         ERR("Failed to create fb\n");
         return false;
     }
-
-    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "FrameBuffer::Init()");
 
     std::unique_ptr<emugl::RenderDocWithMultipleVkInstances> renderDocMultipleVkInstances = nullptr;
     if (!android::base::getEnvironmentVariable("ANDROID_EMU_RENDERDOC").empty()) {
@@ -337,20 +335,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
             .flushColorBufferFromBytes =
                 [fb = fb.get()](uint32_t colorBufferHandle, const void* bytes, size_t bytesSize) {
                     fb->flushColorBufferFromVkBytes(colorBufferHandle, bytes, bytesSize);
-                },
-            .scheduleAsyncWork =
-                [fb = fb.get()](std::function<void()> work, std::string description) {
-                    auto promise = std::make_shared<AutoCancelingPromise>();
-                    auto future = promise->GetFuture();
-                    SyncThread::get()->triggerGeneral(
-                        [promise = std::move(promise), work = std::move(work)]() mutable {
-                            work();
-                            promise->MarkComplete();
-                        },
-                        description);
-                    return future;
-                },
-        };
+                }};
         vkEmu = vk::createGlobalVkEmulation(vkDispatch, callbacks, fb->m_features);
         if (!vkEmu) {
             ERR("Failed to initialize global Vulkan emulation. Disable the Vulkan support.");
@@ -363,10 +348,12 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
             fb->m_vkInstance = vkEmu->instance;
         }
         if (vkEmu->instanceSupportsPhysicalDeviceIDProperties) {
-            INFO("Supports id properties, got a vulkan device UUID");
+            GL_LOG("Supports id properties, got a vulkan device UUID");
+            fprintf(stderr, "%s: Supports id properties, got a vulkan device UUID\n", __func__);
             memcpy(fb->m_vulkanUUID.data(), vkEmu->deviceInfo.idProps.deviceUUID, VK_UUID_SIZE);
         } else {
-            WARN("Doesn't support id properties, no vulkan device UUID");
+            GL_LOG("Doesn't support id properties, no vulkan device UUID");
+            fprintf(stderr, "%s: Doesn't support id properties, no vulkan device UUID\n", __func__);
         }
     }
 
@@ -387,7 +374,9 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     std::unique_ptr<VkEmulationFeatures> vkEmulationFeatures =
         std::make_unique<VkEmulationFeatures>(VkEmulationFeatures{
             .glInteropSupported = false,  // Set later.
-            .deferredCommands = fb->m_features.VulkanQueueSubmitWithCommands.enabled,
+            .deferredCommands =
+                android::base::getEnvironmentVariable("ANDROID_EMU_VK_DISABLE_DEFERRED_COMMANDS")
+                    .empty(),
             .createResourceWithRequirements =
                 android::base::getEnvironmentVariable(
                     "ANDROID_EMU_VK_DISABLE_USE_CREATE_RESOURCES_WITH_REQUIREMENTS")
@@ -607,7 +596,7 @@ FrameBuffer::FrameBuffer(int p_width, int p_height, gfxstream::host::FeatureSet 
     mDisplayConfigs[0] = {p_width, p_height, 160, 160};
     uint32_t displayId = 0;
     if (createDisplay(&displayId) < 0) {
-        ERR( "Failed to create default display");
+        fprintf(stderr, "Failed to create default display\n");
     }
 
     setDisplayPose(displayId, 0, 0, getWidth(), getHeight(), 0);
@@ -1461,11 +1450,8 @@ void FrameBuffer::eraseDelayedCloseColorBufferLocked(
 }
 
 void FrameBuffer::createGraphicsProcessResources(uint64_t puid) {
-    bool inserted = false;
-    {
-        AutoLock mutex(m_procOwnedResourcesLock);
-        inserted = m_procOwnedResources.try_emplace(puid, ProcessResources::create()).second;
-    }
+    AutoLock mutex(m_lock);
+    bool inserted = m_procOwnedResources.try_emplace(puid, ProcessResources::create()).second;
     if (!inserted) {
         WARN("Failed to create process resource for puid %" PRIu64 ".", puid);
     }
@@ -1474,7 +1460,7 @@ void FrameBuffer::createGraphicsProcessResources(uint64_t puid) {
 std::unique_ptr<ProcessResources> FrameBuffer::removeGraphicsProcessResources(uint64_t puid) {
     std::unordered_map<uint64_t, std::unique_ptr<ProcessResources>>::node_type node;
     {
-        AutoLock mutex(m_procOwnedResourcesLock);
+        AutoLock mutex(m_lock);
         node = m_procOwnedResources.extract(puid);
     }
     if (node.empty()) {
@@ -1629,10 +1615,7 @@ void FrameBuffer::readBuffer(HandleType handle, uint64_t offset, uint64_t size, 
 }
 
 void FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
-                                  GLenum format, GLenum type, void* outPixels, uint64_t outPixelsSize) {
-    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "FrameBuffer::readColorBuffer()",
-                          "ColorBuffer", p_colorbuffer);
-
+                                  GLenum format, GLenum type, void* pixels) {
     AutoLock mutex(m_lock);
 
     ColorBufferPtr colorBuffer = findColorBuffer(p_colorbuffer);
@@ -1641,11 +1624,11 @@ void FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int wi
         return;
     }
 
-    colorBuffer->readToBytes(x, y, width, height, format, type, outPixels, outPixelsSize);
+    colorBuffer->readToBytes(x, y, width, height, format, type, pixels);
 }
 
 void FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
-                                     void* outPixels, uint32_t outPixelsSize) {
+                                     void* pixels, uint32_t pixels_size) {
     AutoLock mutex(m_lock);
 
     ColorBufferPtr colorBuffer = findColorBuffer(p_colorbuffer);
@@ -1654,7 +1637,7 @@ void FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int
         return;
     }
 
-    colorBuffer->readYuvToBytes(x, y, width, height, outPixels, outPixelsSize);
+    colorBuffer->readYuvToBytes(x, y, width, height, pixels, pixels_size);
 }
 
 bool FrameBuffer::updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes) {
@@ -1677,9 +1660,6 @@ bool FrameBuffer::updateColorBuffer(HandleType p_colorbuffer,
                                     GLenum format,
                                     GLenum type,
                                     void* pixels) {
-    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "FrameBuffer::updateColorBuffer()",
-                          "ColorBuffer", p_colorbuffer);
-
     if (width == 0 || height == 0) {
         return false;
     }
@@ -2365,7 +2345,6 @@ void FrameBuffer::onSave(Stream* stream, const android::snapshot::ITextureSaverP
 
     // TODO(b/309858017): remove if when ready to bump snapshot version
     if (m_features.VulkanSnapshots.enabled) {
-        AutoLock mutex(m_procOwnedResourcesLock);
         stream->putBe64(m_procOwnedResources.size());
         for (const auto& element : m_procOwnedResources) {
             stream->putBe64(element.first);
@@ -2481,10 +2460,7 @@ bool FrameBuffer::onLoad(Stream* stream,
                 }
             }
 
-            {
-                AutoLock mutex(m_procOwnedResourcesLock);
-                m_procOwnedResources.clear();
-            }
+            m_procOwnedResources.clear();
 
             performDelayedColorBufferCloseLocked(true);
 
@@ -2619,10 +2595,7 @@ bool FrameBuffer::onLoad(Stream* stream,
             uint32_t sequenceNumber = stream->getBe32();
             std::unique_ptr<ProcessResources> processResources = ProcessResources::create();
             processResources->getSequenceNumberPtr()->store(sequenceNumber);
-            {
-                AutoLock mutex(m_procOwnedResourcesLock);
-                m_procOwnedResources.emplace(puid, std::move(processResources));
-            }
+            m_procOwnedResources.emplace(puid, std::move(processResources));
         }
     }
 
@@ -2724,15 +2697,13 @@ void FrameBuffer::unregisterProcessCleanupCallback(void* key) {
 }
 
 const ProcessResources* FrameBuffer::getProcessResources(uint64_t puid) {
-    {
-        AutoLock mutex(m_procOwnedResourcesLock);
-        auto i = m_procOwnedResources.find(puid);
-        if (i != m_procOwnedResources.end()) {
-            return i->second.get();
-        }
+    AutoLock mutex(m_lock);
+    auto i = m_procOwnedResources.find(puid);
+    if (i == m_procOwnedResources.end()) {
+        ERR("Failed to find process owned resources for puid %" PRIu64 ".", puid);
+        return nullptr;
     }
-    ERR("Failed to find process owned resources for puid %" PRIu64 ".", puid);
-    return nullptr;
+    return i->second.get();
 }
 
 int FrameBuffer::createDisplay(uint32_t* displayId) {
@@ -2833,9 +2804,7 @@ bool FrameBuffer::platformImportResource(uint32_t handle, uint32_t info, void* r
         // Note: Additional non-EGL resource-types can be added here, and will
         // be propagated through color-buffer import functionality
         case RESOURCE_TYPE_VK_EXT_MEMORY_HANDLE:
-            // No support for preserveContent for Vulkan external memory handles
-            assert(!preserveContent);
-            return colorBuffer->importNativeResource(resource, type);
+            return colorBuffer->importNativeResource(resource, type, preserveContent);
         default:
             ERR("Error: unsupported resource type: %u", type);
             return false;
@@ -2913,7 +2882,7 @@ void FrameBuffer::setVsyncHz(int vsyncHz) {
 
 void FrameBuffer::scheduleVsyncTask(VsyncThread::VsyncTask task) {
     if (!m_vsyncThread) {
-        ERR("%s: warning: no vsync thread exists", __func__);
+        fprintf(stderr, "%s: warning: no vsync thread exists\n", __func__);
         task(0);
         return;
     }
@@ -2941,12 +2910,12 @@ void FrameBuffer::setDisplayActiveConfig(int configId) {
     INFO("setDisplayActiveConfig %d", configId);
 }
 
-int FrameBuffer::getDisplayConfigsCount() {
+const int FrameBuffer::getDisplayConfigsCount() {
     AutoLock mutex(m_lock);
     return mDisplayConfigs.size();
 }
 
-int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
+const int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
     AutoLock mutex(m_lock);
     if (mDisplayConfigs.find(configId) == mDisplayConfigs.end()) {
         return -1;
@@ -2971,7 +2940,7 @@ int FrameBuffer::getDisplayConfigsParam(int configId, EGLint param) {
     }
 }
 
-int FrameBuffer::getDisplayActiveConfig() {
+const int FrameBuffer::getDisplayActiveConfig() {
     AutoLock mutex(m_lock);
     return mDisplayActiveConfigId >= 0 ? mDisplayActiveConfigId : -1;
 }

@@ -19,11 +19,17 @@ using gfxstream::vk::formatIsSInt;
 using gfxstream::vk::formatIsUInt;
 using gfxstream::vk::formatRequiresSamplerYcbcrConversion;
 
-#define ERR_ONCE(fmt, ...)              \
+#define DISPLAY_VK_ERROR(fmt, ...)                                                            \
+    do {                                                                                      \
+        fprintf(stderr, "%s(%s:%d): " fmt "\n", __func__, __FILE__, __LINE__, ##__VA_ARGS__); \
+        fflush(stderr);                                                                       \
+    } while (0)
+
+#define DISPLAY_VK_ERROR_ONCE(fmt, ...)              \
     do {                                             \
         static bool displayVkInternalLogged = false; \
         if (!displayVkInternalLogged) {              \
-            ERR(fmt, ##__VA_ARGS__);                 \
+            DISPLAY_VK_ERROR(fmt, ##__VA_ARGS__);    \
             displayVkInternalLogged = true;          \
         }                                            \
     } while (0)
@@ -346,12 +352,12 @@ DisplayVk::PostResult DisplayVk::postImpl(const BorrowedImageInfo* sourceImageIn
 
     const auto* surface = getBoundSurface();
     if (!m_swapChainStateVk || !surface) {
-        ERR("Cannot post ColorBuffer: No surface bound.");
+        DISPLAY_VK_ERROR("Haven't bound to a surface, can't post ColorBuffer.");
         return PostResult{true, std::move(completedFuture)};
     }
 
     if (!canPost(sourceImageInfoVk->imageCreateInfo)) {
-        ERR("Can't post ColorBuffer.");
+        DISPLAY_VK_ERROR("Can't post ColorBuffer.");
         return PostResult{true, std::move(completedFuture)};
     }
 
@@ -458,13 +464,13 @@ DisplayVk::PostResult DisplayVk::postImpl(const BorrowedImageInfo* sourceImageIn
     VkFormatFeatureFlags displayBufferFormatFeatures =
         getFormatFeatures(displayBufferFormat, displayBufferTiling);
     if (formatIsDepthOrStencil(displayBufferFormat)) {
-        ERR_ONCE(
+        DISPLAY_VK_ERROR_ONCE(
             "The format of the display buffer, %s, is a depth/stencil format, we can only use the "
             "VK_FILTER_NEAREST filter according to VUID-vkCmdBlitImage-srcImage-00232.",
             string_VkFormat(displayBufferFormat));
         filter = VK_FILTER_NEAREST;
     } else if (!(displayBufferFormatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
-        ERR_ONCE(
+        DISPLAY_VK_ERROR_ONCE(
             "The format of the display buffer, %s, with the tiling, %s, doesn't support "
             "VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT, so we can only use the "
             "VK_FILTER_NEAREST filter according VUID-vkCmdBlitImage-filter-02001. The supported "
@@ -577,7 +583,7 @@ VkFormatFeatureFlags DisplayVk::getFormatFeatures(VkFormat format, VkImageTiling
     } else if (tiling == VK_IMAGE_TILING_OPTIMAL) {
         formatFeatures = formatProperties.optimalTilingFeatures;
     } else {
-        ERR("Unknown tiling %#" PRIx64 ".", static_cast<uint64_t>(tiling));
+        DISPLAY_VK_ERROR("Unknown tiling %#" PRIx64 ".", static_cast<uint64_t>(tiling));
     }
     return formatFeatures;
 }
@@ -587,7 +593,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
     // VK_FORMAT_FEATURE_BLIT_SRC_BIT.
     VkFormatFeatureFlags formatFeatures = getFormatFeatures(postImageCi.format, postImageCi.tiling);
     if (!(formatFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) {
-        ERR(
+        DISPLAY_VK_ERROR(
             "VK_FORMAT_FEATURE_BLIT_SRC_BLIT is not supported for VkImage with format %s, tilling "
             "%s. Supported features are %s.",
             string_VkFormat(postImageCi.format), string_VkImageTiling(postImageCi.tiling),
@@ -598,7 +604,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
     // According to VUID-vkCmdBlitImage-srcImage-06421, srcImage must not use a format that requires
     // a sampler Y’CBCR conversion.
     if (formatRequiresSamplerYcbcrConversion(postImageCi.format)) {
-        ERR("Format %s requires a sampler Y'CbCr conversion. Can't be used to post.",
+        DISPLAY_VK_ERROR("Format %s requires a sampler Y'CbCr conversion. Can't be used to post.",
                          string_VkFormat(postImageCi.format));
         return false;
     }
@@ -606,7 +612,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
     if (!(postImageCi.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         // According to VUID-vkCmdBlitImage-srcImage-00219, srcImage must have been created with
         // VK_IMAGE_USAGE_TRANSFER_SRC_BIT usage flag.
-        ERR(
+        DISPLAY_VK_ERROR(
             "The VkImage is not created with the VK_IMAGE_USAGE_TRANSFER_SRC_BIT usage flag. The "
             "usage flags are %s.",
             string_VkImageUsageFlags(postImageCi.usage).c_str());
@@ -619,7 +625,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
         // created with a signed integer VkFormat, the other must also have been created with a
         // signed integer VkFormat.
         if (!(formatIsSInt(postImageCi.format) && formatIsSInt(m_swapChainStateVk->getFormat()))) {
-            ERR(
+            DISPLAY_VK_ERROR(
                 "The format(%s) doesn't match with the format of the presentable image(%s): either "
                 "of the formats is a signed integer VkFormat, but the other is not.",
                 string_VkFormat(postImageCi.format), string_VkFormat(swapChainFormat));
@@ -632,7 +638,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
         // created with an unsigned integer VkFormat, the other must also have been created with an
         // unsigned integer VkFormat.
         if (!(formatIsUInt(postImageCi.format) && formatIsUInt(swapChainFormat))) {
-            ERR(
+            DISPLAY_VK_ERROR(
                 "The format(%s) doesn't match with the format of the presentable image(%s): either "
                 "of the formats is an unsigned integer VkFormat, but the other is not.",
                 string_VkFormat(postImageCi.format), string_VkFormat(swapChainFormat));
@@ -644,7 +650,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
         // According to VUID-vkCmdBlitImage-srcImage-00231, if either of srcImage or dstImage was
         // created with a depth/stencil format, the other must have exactly the same format.
         if (postImageCi.format != swapChainFormat) {
-            ERR(
+            DISPLAY_VK_ERROR(
                 "The format(%s) doesn't match with the format of the presentable image(%s): either "
                 "of the formats is a depth/stencil VkFormat, but the other is not the same format.",
                 string_VkFormat(postImageCi.format), string_VkFormat(swapChainFormat));
@@ -655,7 +661,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
     if (postImageCi.samples != VK_SAMPLE_COUNT_1_BIT) {
         // According to VUID-vkCmdBlitImage-srcImage-00233, srcImage must have been created with a
         // samples value of VK_SAMPLE_COUNT_1_BIT.
-        ERR(
+        DISPLAY_VK_ERROR(
             "The VkImage is not created with the VK_SAMPLE_COUNT_1_BIT samples value. The samples "
             "value is %s.",
             string_VkSampleCountFlagBits(postImageCi.samples));
@@ -664,7 +670,7 @@ bool DisplayVk::canPost(const VkImageCreateInfo& postImageCi) {
     if (postImageCi.flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT) {
         // According to VUID-vkCmdBlitImage-dstImage-02545, dstImage and srcImage must not have been
         // created with flags containing VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT.
-        ERR(
+        DISPLAY_VK_ERROR(
             "The VkImage can't be created with flags containing "
             "VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT. The flags are %s.",
             string_VkImageCreateFlags(postImageCi.flags).c_str());

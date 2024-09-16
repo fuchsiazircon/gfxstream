@@ -65,6 +65,7 @@ config("common_config") {
 }
 
 python_binary("vk_entrypoints_gen_bin") {
+  enable_mypy = false
   main_source = "$mesa_source_root/src/vulkan/util/vk_entrypoints_gen.py"
 
   sources = [
@@ -125,14 +126,14 @@ source_set("goldfish_srcs") {
     "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/syslog/structured_backend",
+    "//sdk/lib/zxio",
     "//third_party/Vulkan-Headers:vulkan_headers",
-    "//zircon/system/ulib/async:async-cpp",
-    "//zircon/system/ulib/async-loop:async-loop-cpp",
     "//zircon/system/ulib/trace:trace-with-static-engine",
     "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
     "//zircon/system/ulib/zx",
-    "//zircon/system/ulib/zxio",
   ]
 
   deps = [ ":gfxstream_vk_entrypoints" ]
@@ -282,11 +283,11 @@ loadable_module("libvulkan_gfxstream") {
       ":goldfish_srcs",
       "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
       "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+      "//sdk/lib/zxio",
       "//src/graphics/lib/magma/src/libmagma",
       "//src/zircon/lib/zircon",
       "//zircon/system/ulib/trace:trace-with-static-engine",
       "//zircon/system/ulib/zx",
-      "//zircon/system/ulib/zxio",
     ]
 
     public_deps = [ "//third_party/Vulkan-Headers:vulkan_headers" ]
@@ -294,8 +295,8 @@ loadable_module("libvulkan_gfxstream") {
     # Vulkan ICDs on Fuchsia are only allowed to depend on (parts of) libc
     # and libzircon, and no other shared libraries.
     assert_no_deps = [
+      "//sdk/lib/async-default",
       "//sdk/lib/fdio",
-      "//zircon/system/ulib/async-default",
     ]
   }
 }

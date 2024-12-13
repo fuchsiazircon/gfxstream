@@ -2297,26 +2297,6 @@ void unmarshal_VkMultiviewPerViewAttributesInfoNVX(
     VkMultiviewPerViewAttributesInfoNVX* forUnmarshaling);
 
 #endif
-#ifdef VK_KHR_multiview
-DEFINE_ALIAS_FUNCTION(marshal_VkRenderPassMultiviewCreateInfo,
-                      marshal_VkRenderPassMultiviewCreateInfoKHR)
-
-DEFINE_ALIAS_FUNCTION(unmarshal_VkRenderPassMultiviewCreateInfo,
-                      unmarshal_VkRenderPassMultiviewCreateInfoKHR)
-
-DEFINE_ALIAS_FUNCTION(marshal_VkPhysicalDeviceMultiviewFeatures,
-                      marshal_VkPhysicalDeviceMultiviewFeaturesKHR)
-
-DEFINE_ALIAS_FUNCTION(unmarshal_VkPhysicalDeviceMultiviewFeatures,
-                      unmarshal_VkPhysicalDeviceMultiviewFeaturesKHR)
-
-DEFINE_ALIAS_FUNCTION(marshal_VkPhysicalDeviceMultiviewProperties,
-                      marshal_VkPhysicalDeviceMultiviewPropertiesKHR)
-
-DEFINE_ALIAS_FUNCTION(unmarshal_VkPhysicalDeviceMultiviewProperties,
-                      unmarshal_VkPhysicalDeviceMultiviewPropertiesKHR)
-
-#endif
 #ifdef VK_KHR_get_physical_device_properties2
 DEFINE_ALIAS_FUNCTION(marshal_VkPhysicalDeviceFeatures2, marshal_VkPhysicalDeviceFeatures2KHR)
 
@@ -2763,32 +2743,6 @@ DEFINE_ALIAS_FUNCTION(marshal_VkPhysicalDeviceShaderSubgroupExtendedTypesFeature
 
 DEFINE_ALIAS_FUNCTION(unmarshal_VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures,
                       unmarshal_VkPhysicalDeviceShaderSubgroupExtendedTypesFeaturesKHR)
-
-#endif
-#ifdef VK_KHR_global_priority
-void marshal_VkDeviceQueueGlobalPriorityCreateInfoKHR(
-    VulkanStream* vkStream, VkStructureType rootType,
-    const VkDeviceQueueGlobalPriorityCreateInfoKHR* forMarshaling);
-
-void unmarshal_VkDeviceQueueGlobalPriorityCreateInfoKHR(
-    VulkanStream* vkStream, VkStructureType rootType,
-    VkDeviceQueueGlobalPriorityCreateInfoKHR* forUnmarshaling);
-
-void marshal_VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR(
-    VulkanStream* vkStream, VkStructureType rootType,
-    const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR* forMarshaling);
-
-void unmarshal_VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR(
-    VulkanStream* vkStream, VkStructureType rootType,
-    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR* forUnmarshaling);
-
-void marshal_VkQueueFamilyGlobalPriorityPropertiesKHR(
-    VulkanStream* vkStream, VkStructureType rootType,
-    const VkQueueFamilyGlobalPriorityPropertiesKHR* forMarshaling);
-
-void unmarshal_VkQueueFamilyGlobalPriorityPropertiesKHR(
-    VulkanStream* vkStream, VkStructureType rootType,
-    VkQueueFamilyGlobalPriorityPropertiesKHR* forUnmarshaling);
 
 #endif
 #ifdef VK_KHR_vulkan_memory_model

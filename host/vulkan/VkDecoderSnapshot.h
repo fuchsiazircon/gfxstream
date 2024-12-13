@@ -57,12 +57,9 @@ class VkDecoderSnapshot {
     VkDecoderSnapshot();
     ~VkDecoderSnapshot();
 
-    void clear();
-
-    void saveReplayBuffers(android::base::Stream* stream);
-    static void loadReplayBuffers(android::base::Stream* stream,
-                                  std::vector<uint64_t>* outHandleBuffer,
-                                  std::vector<uint8_t>* outDecoderBuffer);
+    void save(android::base::Stream* stream);
+    void load(android::base::Stream* stream, emugl::GfxApiLogger& gfx_logger,
+              emugl::HealthMonitor<>* healthMonitor);
 
     VkSnapshotApiCallInfo* createApiCallInfo();
     void destroyApiCallInfoIfUnused(VkSnapshotApiCallInfo* info);

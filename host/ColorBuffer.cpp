@@ -80,15 +80,14 @@ std::shared_ptr<ColorBuffer> ColorBuffer::create(gl::EmulationGl* emulationGl,
     }
 #endif
 
-    if (emulationVk) {
+    if (emulationVk && emulationVk->live) {
         const bool vulkanOnly = colorBuffer->mColorBufferGl == nullptr;
         uint32_t memoryProperty = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         if (vulkanOnly && linear) {
             memoryProperty |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         }
-        colorBuffer->mColorBufferVk =
-            vk::ColorBufferVk::create(*emulationVk, handle, width, height, format, frameworkFormat,
-                                      vulkanOnly, memoryProperty, stream);
+        colorBuffer->mColorBufferVk = vk::ColorBufferVk::create(
+            handle, width, height, format, frameworkFormat, vulkanOnly, memoryProperty, stream);
         if (!colorBuffer->mColorBufferVk) {
             if (emulationGl) {
                 // Historically, ColorBufferVk setup was deferred until the first actual Vulkan
@@ -102,12 +101,12 @@ std::shared_ptr<ColorBuffer> ColorBuffer::create(gl::EmulationGl* emulationGl,
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     bool b271028352Workaround = emulationGl && strstr(emulationGl->getGlesRenderer().c_str(), "Intel");
-    bool vkSnapshotEnabled = emulationVk && emulationVk->getFeatures().VulkanSnapshots.enabled;
+    bool vkSnapshotEnabled = emulationVk && emulationVk->features.VulkanSnapshots.enabled;
 
     if ((!stream || vkSnapshotEnabled) && colorBuffer->mColorBufferGl && colorBuffer->mColorBufferVk &&
         !b271028352Workaround && shouldAttemptExternalMemorySharing(frameworkFormat)) {
         colorBuffer->touch();
-        auto memoryExport = emulationVk->exportColorBufferMemory(handle);
+        auto memoryExport = vk::exportColorBufferMemory(handle);
         if (memoryExport) {
             if (colorBuffer->mColorBufferGl->importMemory(
 #ifdef _WIN32
@@ -297,7 +296,7 @@ std::unique_ptr<BorrowedImageInfo> ColorBuffer::borrowForComposition(UsedApi api
             if (!mColorBufferVk) {
                 GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "ColorBufferGl not available.";
             }
-            return mColorBufferVk->borrowForComposition(isTarget);
+            return vk::borrowColorBufferForComposition(getHndl(), isTarget);
         }
     }
     GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "Unimplemented";
@@ -318,7 +317,7 @@ std::unique_ptr<BorrowedImageInfo> ColorBuffer::borrowForDisplay(UsedApi api) {
             if (!mColorBufferVk) {
                 GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "ColorBufferGl not available.";
             }
-            return mColorBufferVk->borrowForDisplay();
+            return vk::borrowColorBufferForDisplay(getHndl());
         }
     }
     GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "Unimplemented";
@@ -349,7 +348,7 @@ bool ColorBuffer::flushFromVk() {
         return true;
     }
     std::vector<uint8_t> contents;
-    if (!mColorBufferVk->readToBytes(&contents)) {
+    if (!vk::readColorBufferToBytes(mHandle, &contents)) {
         ERR("Failed to get VK contents for ColorBuffer:%d", mHandle);
         return false;
     }
@@ -437,6 +436,56 @@ bool ColorBuffer::invalidateForVk() {
 #endif
     mGlTexDirty = false;
     return true;
+}
+
+bool ColorBuffer::importNativeResource(void* nativeResource, uint32_t type) {
+    switch (type) {
+        case RESOURCE_TYPE_VK_EXT_MEMORY_HANDLE: {
+            if (mColorBufferGl) {
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                    << "Native resource import type %s is invalid when GL emulation is active. "
+                    << "Use RESOURCE_TYPE_EGL_NATIVE_PIXMAP of RESOURCE_TYPE_EGL_IMAGE imports "
+                       "instead.";
+                return false;
+            } else if (!mColorBufferVk) {
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                    << "Vulkan emulation must be available for RESOURCE_TYPE_VK_EXT_MEMORY_HANDLE "
+                       "import.";
+                return false;
+            }
+
+            uint32_t extMemStreamHandleType = 0x0;
+#if defined(__QNX__)
+            // TODO(aruby@blackberry.com): Remove RESOURCE_TYPE_VK_EXT_MEMORY_HANDLE,
+            // require STREAM_* types to be specified directly (allowing for multiple external
+            // memory memory handle types on a given platform).
+            extMemStreamHandleType = STREAM_MEM_HANDLE_TYPE_SCREEN_BUFFER_QNX;
+#endif
+            if (extMemStreamHandleType) {
+                return mColorBufferVk->importExtMemoryHandle(nativeResource,
+                                                             extMemStreamHandleType);
+            } else {
+                ERR("importNativeResource not supported for this platform.");
+                return false;
+            }
+        }
+        default:
+            GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                << "Unrecognized type for ColorBuffer::importNativeResource.";
+            return false;
+    }
+}
+
+int ColorBuffer::waitSync() {
+    if (mColorBufferGl) {
+        return -1;
+    }
+
+    if (!mColorBufferVk) {
+        return -1;
+    }
+
+    return mColorBufferVk->waitSync();
 }
 
 std::optional<BlobDescriptorInfo> ColorBuffer::exportBlob() {

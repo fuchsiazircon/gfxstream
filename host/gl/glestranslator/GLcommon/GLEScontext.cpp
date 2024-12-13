@@ -975,7 +975,7 @@ const GLvoid* GLEScontext::setPointer(GLenum arrType,GLint size,GLenum type,GLsi
                 m_shareGroup
                         ->getObjectData(NamedObjectType::VERTEXBUFFER,
                                         bufferName));
-        if(offset >= vbo->getSize() || ((int)(vbo->getSize() - offset) < size)) {
+        if(offset >= vbo->getSize() || vbo->getSize() - offset < size) {
 #ifdef _DEBUG
             ERR("Warning: Invalid pointer offset %u, arrType %d, type %d", offset, arrType, type);
 #endif
@@ -1143,12 +1143,7 @@ void GLEScontext::convertDirectVBO(GLESConversionArrays& cArrs,GLint first,GLsiz
 }
 
 unsigned int GLEScontext::findMaxIndex(GLsizei count,GLenum type,const GLvoid* indices) {
-    // finding max index
-    if (!indices || !GLESvalidate::drawType(type)) {
-        ERR("%s called with invalid arguments (%d, %u, %p)", __func__, count, type, indices);
-        return 0;
-    }
-
+    //finding max index
     unsigned int max = 0;
     if(type == GL_UNSIGNED_BYTE) {
         GLubyte*  b_indices  =(GLubyte *)indices;

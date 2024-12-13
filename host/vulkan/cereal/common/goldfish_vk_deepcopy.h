@@ -1210,17 +1210,6 @@ void deepcopy_VkMultiviewPerViewAttributesInfoNVX(Allocator* alloc, VkStructureT
                                                   VkMultiviewPerViewAttributesInfoNVX* to);
 
 #endif
-#ifdef VK_KHR_multiview
-DEFINE_ALIAS_FUNCTION(deepcopy_VkRenderPassMultiviewCreateInfo,
-                      deepcopy_VkRenderPassMultiviewCreateInfoKHR)
-
-DEFINE_ALIAS_FUNCTION(deepcopy_VkPhysicalDeviceMultiviewFeatures,
-                      deepcopy_VkPhysicalDeviceMultiviewFeaturesKHR)
-
-DEFINE_ALIAS_FUNCTION(deepcopy_VkPhysicalDeviceMultiviewProperties,
-                      deepcopy_VkPhysicalDeviceMultiviewPropertiesKHR)
-
-#endif
 #ifdef VK_KHR_get_physical_device_properties2
 DEFINE_ALIAS_FUNCTION(deepcopy_VkPhysicalDeviceFeatures2, deepcopy_VkPhysicalDeviceFeatures2KHR)
 
@@ -1452,23 +1441,6 @@ DEFINE_ALIAS_FUNCTION(deepcopy_VkDescriptorSetLayoutSupport,
 #ifdef VK_KHR_shader_subgroup_extended_types
 DEFINE_ALIAS_FUNCTION(deepcopy_VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures,
                       deepcopy_VkPhysicalDeviceShaderSubgroupExtendedTypesFeaturesKHR)
-
-#endif
-#ifdef VK_KHR_global_priority
-void deepcopy_VkDeviceQueueGlobalPriorityCreateInfoKHR(
-    Allocator* alloc, VkStructureType rootType,
-    const VkDeviceQueueGlobalPriorityCreateInfoKHR* from,
-    VkDeviceQueueGlobalPriorityCreateInfoKHR* to);
-
-void deepcopy_VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR(
-    Allocator* alloc, VkStructureType rootType,
-    const VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR* from,
-    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR* to);
-
-void deepcopy_VkQueueFamilyGlobalPriorityPropertiesKHR(
-    Allocator* alloc, VkStructureType rootType,
-    const VkQueueFamilyGlobalPriorityPropertiesKHR* from,
-    VkQueueFamilyGlobalPriorityPropertiesKHR* to);
 
 #endif
 #ifdef VK_KHR_vulkan_memory_model

@@ -40,7 +40,7 @@ class EmulationGl;
 namespace gfxstream {
 namespace vk {
 class ColorBufferVk;
-class VkEmulation;
+struct VkEmulation;
 }  // namespace vk
 }  // namespace gfxstream
 
@@ -92,7 +92,9 @@ class ColorBuffer : public android::snapshot::LazySnapshotObj<ColorBuffer> {
     bool flushFromVkBytes(const void* bytes, size_t bytesSize);
     bool invalidateForGl();
     bool invalidateForVk();
+    bool importNativeResource(void* nativeResource, uint32_t type);
 
+    int waitSync();
     std::optional<BlobDescriptorInfo> exportBlob();
 
 #if GFXSTREAM_ENABLE_HOST_GLES

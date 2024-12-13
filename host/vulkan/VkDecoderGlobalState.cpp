@@ -21,10 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "FrameBuffer.h"
-#include "GraphicsDriverLock.h"
 #include "RenderThreadInfoVk.h"
-#include "TrivialStream.h"
 #include "VkAndroidNativeBuffer.h"
 #include "VkCommonOperations.h"
 #include "VkDecoderContext.h"
@@ -32,15 +29,15 @@
 #include "VkDecoderSnapshot.h"
 #include "VkDecoderSnapshotUtils.h"
 #include "VkEmulatedPhysicalDeviceMemory.h"
-#include "VkEmulatedPhysicalDeviceQueue.h"
-#include "VulkanBoxedHandles.h"
 #include "VulkanDispatch.h"
 #include "VulkanStream.h"
 #include "aemu/base/Optional.h"
-#include "aemu/base/ThreadAnnotations.h"
+#include "aemu/base/containers/EntityManager.h"
+#include "aemu/base/containers/HybridEntityManager.h"
 #include "aemu/base/containers/Lookup.h"
 #include "aemu/base/files/Stream.h"
 #include "aemu/base/memory/SharedMemory.h"
+#include "aemu/base/synchronization/ConditionVariable.h"
 #include "aemu/base/synchronization/Lock.h"
 #include "aemu/base/system/System.h"
 #include "common/goldfish_vk_deepcopy.h"
@@ -61,7 +58,6 @@
 #include "vulkan/emulated_textures/CompressedImageInfo.h"
 #include "vulkan/emulated_textures/GpuDecompressionPipeline.h"
 #include "vulkan/vk_enum_string_helper.h"
-#include "vulkan/vulkan_core.h"
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -91,6 +87,7 @@ namespace gfxstream {
 namespace vk {
 
 using android::base::AutoLock;
+using android::base::ConditionVariable;
 using android::base::DescriptorType;
 using android::base::Lock;
 using android::base::MetricEventBadPacketLength;
@@ -199,7 +196,7 @@ static constexpr uint32_t kMinVersion = VK_MAKE_VERSION(1, 0, 0);
 static constexpr uint64_t kPageSizeforBlob = 4096;
 static constexpr uint64_t kPageMaskForBlob = ~(0xfff);
 
-static std::atomic<uint64_t> sNextHostBlobId{1};
+static uint64_t hostBlobId = 0;
 
 // b/319729462
 // On snapshot load, thread local data is not available, thus we use a
@@ -207,19 +204,185 @@ static std::atomic<uint64_t> sNextHostBlobId{1};
 // snapshot with virtio.
 static uint32_t kTemporaryContextIdForSnapshotLoading = 1;
 
+static std::unordered_set<std::string> kSnapshotAppAllowList = {"Chromium"};
+static std::unordered_set<std::string> kSnapshotEngineAllowList = {"ANGLE", "ace"};
+
+#define DEFINE_BOXED_HANDLE_TYPE_TAG(type) Tag_##type,
+
+enum BoxedHandleTypeTag {
+    Tag_Invalid = 0,
+    GOLDFISH_VK_LIST_HANDLE_TYPES_BY_STAGE(DEFINE_BOXED_HANDLE_TYPE_TAG)
+
+    // additional generic tag
+    Tag_VkGeneric = 1001,
+};
+
+template <class T>
+class BoxedHandleManager {
+   public:
+    // The hybrid entity manager uses a sequence lock to protect access to
+    // a working set of 16000 handles, allowing us to avoid using a regular
+    // lock for those. Performance is degraded when going over this number,
+    // as it will then fall back to a std::map.
+    //
+    // We use 16000 as the max number of live handles to track; we don't
+    // expect the system to go over 16000 total live handles, outside some
+    // dEQP object management tests.
+    using Store = android::base::HybridEntityManager<16000, uint64_t, T>;
+
+    Lock lock;
+    mutable Store store;
+    std::unordered_map<uint64_t, uint64_t> reverseMap;
+    struct DelayedRemove {
+        uint64_t handle;
+        std::function<void()> callback;
+    };
+    std::unordered_map<VkDevice, std::vector<DelayedRemove>> delayedRemoves;
+
+    void clear() {
+        reverseMap.clear();
+        store.clear();
+    }
+
+    uint64_t add(const T& item, BoxedHandleTypeTag tag) {
+        auto res = (uint64_t)store.add(item, (size_t)tag);
+        AutoLock l(lock);
+        reverseMap[(uint64_t)(item.underlying)] = res;
+        return res;
+    }
+
+    uint64_t addFixed(uint64_t handle, const T& item, BoxedHandleTypeTag tag) {
+        auto res = (uint64_t)store.addFixed(handle, item, (size_t)tag);
+        AutoLock l(lock);
+        reverseMap[(uint64_t)(item.underlying)] = res;
+        return res;
+    }
+
+    void update(uint64_t handle, const T& item, BoxedHandleTypeTag tag) {
+        auto storedItem = store.get(handle);
+        uint64_t oldHandle = (uint64_t)storedItem->underlying;
+        *storedItem = item;
+        AutoLock l(lock);
+        if (oldHandle) {
+            reverseMap.erase(oldHandle);
+        }
+        reverseMap[(uint64_t)(item.underlying)] = handle;
+    }
+
+    void remove(uint64_t h) {
+        auto item = get(h);
+        if (item) {
+            AutoLock l(lock);
+            reverseMap.erase((uint64_t)(item->underlying));
+        }
+        store.remove(h);
+    }
+
+    void removeDelayed(uint64_t h, VkDevice device, std::function<void()> callback) {
+        AutoLock l(lock);
+        delayedRemoves[device].push_back({h, callback});
+    }
+
+    void processDelayedRemovesGlobalStateLocked(VkDevice device) {
+        AutoLock l(lock);
+        auto it = delayedRemoves.find(device);
+        if (it == delayedRemoves.end()) return;
+        auto& delayedRemovesList = it->second;
+        for (const auto& r : delayedRemovesList) {
+            auto h = r.handle;
+            // VkDecoderGlobalState is already locked when callback is called.
+            if (r.callback) {
+                r.callback();
+            }
+            store.remove(h);
+        }
+        delayedRemovesList.clear();
+        delayedRemoves.erase(it);
+    }
+
+    T* get(uint64_t h) { return (T*)store.get_const(h); }
+
+    uint64_t getBoxedFromUnboxedLocked(uint64_t unboxed) {
+        auto* res = android::base::find(reverseMap, unboxed);
+        if (!res) return 0;
+        return *res;
+    }
+};
+
+struct OrderMaintenanceInfo {
+    uint32_t sequenceNumber = 0;
+    Lock lock;
+    ConditionVariable cv;
+
+    uint32_t refcount = 1;
+
+    void incRef() { __atomic_add_fetch(&refcount, 1, __ATOMIC_SEQ_CST); }
+
+    bool decRef() { return 0 == __atomic_sub_fetch(&refcount, 1, __ATOMIC_SEQ_CST); }
+};
+
+static void acquireOrderMaintInfo(OrderMaintenanceInfo* ord) {
+    if (!ord) return;
+    ord->incRef();
+}
+
+static void releaseOrderMaintInfo(OrderMaintenanceInfo* ord) {
+    if (!ord) return;
+    if (ord->decRef()) delete ord;
+}
+
+template <class T>
+class DispatchableHandleInfo {
+   public:
+    T underlying;
+    VulkanDispatch* dispatch = nullptr;
+    bool ownDispatch = false;
+    OrderMaintenanceInfo* ordMaintInfo = nullptr;
+    VulkanMemReadingStream* readStream = nullptr;
+};
+
+static BoxedHandleManager<DispatchableHandleInfo<uint64_t>> sBoxedHandleManager;
+
+struct ReadStreamRegistry {
+    Lock mLock;
+
+    std::vector<VulkanMemReadingStream*> freeStreams;
+
+    ReadStreamRegistry() { freeStreams.reserve(100); };
+
+    VulkanMemReadingStream* pop(const gfxstream::host::FeatureSet& features) {
+        AutoLock lock(mLock);
+        if (freeStreams.empty()) {
+            return new VulkanMemReadingStream(nullptr, features);
+        } else {
+            VulkanMemReadingStream* res = freeStreams.back();
+            freeStreams.pop_back();
+            return res;
+        }
+    }
+
+    void push(VulkanMemReadingStream* stream) {
+        AutoLock lock(mLock);
+        freeStreams.push_back(stream);
+    }
+};
+
+static ReadStreamRegistry sReadStreamRegistry;
+
 class VkDecoderGlobalState::Impl {
    public:
-    Impl(VkEmulation* emulation)
+    Impl()
         : m_vk(vkDispatch()),
-          m_vkEmulation(emulation),
-          mRenderDocWithMultipleVkInstances(m_vkEmulation->getRenderDoc()) {
-        mSnapshotsEnabled = m_vkEmulation->getFeatures().VulkanSnapshots.enabled;
+          m_emu(getGlobalVkEmulation()),
+          mRenderDocWithMultipleVkInstances(m_emu->guestRenderDoc.get()) {
+        mSnapshotsEnabled = m_emu->features.VulkanSnapshots.enabled;
         mBatchedDescriptorSetUpdateEnabled =
-            m_vkEmulation->getFeatures().VulkanBatchedDescriptorSetUpdate.enabled;
+            m_emu->features.VulkanBatchedDescriptorSetUpdate.enabled;
         mVkCleanupEnabled =
             android::base::getEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP") != "1";
         mLogging = android::base::getEnvironmentVariable("ANDROID_EMU_VK_LOG_CALLS") == "1";
         mVerbosePrints = android::base::getEnvironmentVariable("ANDROID_EMUGL_VERBOSE") == "1";
+        mEnableVirtualVkQueue = m_emu->features.VulkanVirtualQueue.enabled;
 
         if (get_emugl_address_space_device_control_ops().control_get_hw_funcs &&
             get_emugl_address_space_device_control_ops().control_get_hw_funcs()) {
@@ -232,8 +395,9 @@ class VkDecoderGlobalState::Impl {
     ~Impl() = default;
 
     // Resets all internal tracking info.
-    // Assumes that the heavyweight cleanup operations have already happened.
-    void clearLocked() REQUIRES(mMutex) {
+    // Assumes that the heavyweight cleanup operations
+    // have already happened.
+    void clear() {
         mInstanceInfo.clear();
         mPhysdevInfo.clear();
         mDeviceInfo.clear();
@@ -249,7 +413,6 @@ class VkDecoderGlobalState::Impl {
         mMemoryInfo.clear();
         mShaderModuleInfo.clear();
         mPipelineCacheInfo.clear();
-        mPipelineLayoutInfo.clear();
         mPipelineInfo.clear();
         mRenderPassInfo.clear();
         mFramebufferInfo.clear();
@@ -261,9 +424,10 @@ class VkDecoderGlobalState::Impl {
 #endif
         mDescriptorUpdateTemplateInfo.clear();
 
-        sBoxedHandleManager.clear();
+        mCreatedHandlesForSnapshotLoad.clear();
+        mCreatedHandlesForSnapshotLoadIndex = 0;
 
-        mSnapshot.clear();
+        sBoxedHandleManager.clear();
     }
 
     bool snapshotsEnabled() const { return mSnapshotsEnabled; }
@@ -272,51 +436,52 @@ class VkDecoderGlobalState::Impl {
 
     bool vkCleanupEnabled() const { return mVkCleanupEnabled; }
 
-    const gfxstream::host::FeatureSet& getFeatures() const { return m_vkEmulation->getFeatures(); }
+    const gfxstream::host::FeatureSet& getFeatures() const { return m_emu->features; }
 
-    StateBlock createSnapshotStateBlock(VkDevice unboxed_device) REQUIRES(mMutex) {
-        const auto& device = unboxed_device;
-        const auto& deviceInfo = android::base::find(mDeviceInfo, device);
-        const auto physicalDevice = deviceInfo->physicalDevice;
-        const auto& physicalDeviceInfo = android::base::find(mPhysdevInfo, physicalDevice);
-        const auto& instanceInfo = android::base::find(mInstanceInfo, physicalDeviceInfo->instance);
+    StateBlock createSnapshotStateBlock(VkDevice unboxed_device) {
+            const auto& device = unboxed_device;
+            const auto& deviceInfo = android::base::find(mDeviceInfo, device);
+            const auto physicalDevice = deviceInfo->physicalDevice;
+            const auto& physicalDeviceInfo = android::base::find(mPhysdevInfo, physicalDevice);
+            const auto& instanceInfo = android::base::find(mInstanceInfo, physicalDeviceInfo->instance);
 
-        VulkanDispatch* ivk = dispatch_VkInstance(instanceInfo->boxed);
-        VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
+            VulkanDispatch* ivk = dispatch_VkInstance(instanceInfo->boxed);
+            VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
 
-        StateBlock stateBlock{
-            .physicalDevice = physicalDevice,
-            .physicalDeviceInfo = physicalDeviceInfo,
-            .device = device,
-            .deviceDispatch = dvk,
-            .queue = VK_NULL_HANDLE,
-            .commandPool = VK_NULL_HANDLE,
-        };
+            StateBlock stateBlock{
+                .physicalDevice = physicalDevice,
+                .physicalDeviceInfo = physicalDeviceInfo,
+                .device = device,
+                .deviceDispatch = dvk,
+                .queue = VK_NULL_HANDLE,
+                .commandPool = VK_NULL_HANDLE,
+            };
 
-        uint32_t queueFamilyCount = 0;
-        ivk->vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
-        std::vector<VkQueueFamilyProperties> queueFamilyProps(queueFamilyCount);
-        ivk->vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount,
-                                                      queueFamilyProps.data());
-        uint32_t queueFamilyIndex = 0;
-        for (auto queue : deviceInfo->queues) {
-            int idx = queue.first;
-            if ((queueFamilyProps[idx].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) {
-                continue;
+            uint32_t queueFamilyCount = 0;
+            ivk->vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount,
+                                                          nullptr);
+            std::vector<VkQueueFamilyProperties> queueFamilyProps(queueFamilyCount);
+            ivk->vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount,
+                                                          queueFamilyProps.data());
+            uint32_t queueFamilyIndex = 0;
+            for (auto queue : deviceInfo->queues) {
+                int idx = queue.first;
+                if ((queueFamilyProps[idx].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) {
+                    continue;
+                }
+                stateBlock.queue = queue.second[0];
+                queueFamilyIndex = idx;
+                break;
             }
-            stateBlock.queue = queue.second[0];
-            queueFamilyIndex = idx;
-            break;
-        }
 
-        VkCommandPoolCreateInfo commandPoolCi = {
-            VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            0,
-            VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            queueFamilyIndex,
-        };
-        dvk->vkCreateCommandPool(device, &commandPoolCi, nullptr, &stateBlock.commandPool);
-        return stateBlock;
+            VkCommandPoolCreateInfo commandPoolCi = {
+                VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                0,
+                VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                queueFamilyIndex,
+            };
+            dvk->vkCreateCommandPool(device, &commandPoolCi, nullptr, &stateBlock.commandPool);
+            return stateBlock;
     }
 
     void releaseSnapshotStateBlock(const StateBlock* stateBlock) {
@@ -324,18 +489,14 @@ class VkDecoderGlobalState::Impl {
     }
 
     void save(android::base::Stream* stream) {
-        VERBOSE("VulkanSnapshots save (begin)");
-        std::lock_guard<std::mutex> lock(mMutex);
-
         mSnapshotState = SnapshotState::Saving;
 
-#ifdef CONFIG_AEMU
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_SUPPORT
         if (!mInstanceInfo.empty()) {
             get_emugl_vm_operations().setStatSnapshotUseVulkan();
         }
 #endif
 
-        VERBOSE("snapshot save: setup internal structures");
         {
             std::unordered_map<VkDevice, uint32_t> deviceToContextId;
             for (const auto& [device, deviceInfo] : mDeviceInfo) {
@@ -352,8 +513,7 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        VERBOSE("snapshot save: replay command stream");
-        snapshot()->saveReplayBuffers(stream);
+        snapshot()->save(stream);
 
         // Save mapped memory
         uint32_t memoryCount = 0;
@@ -362,7 +522,6 @@ class VkDecoderGlobalState::Impl {
                 memoryCount++;
             }
         }
-        VERBOSE("snapshot save: mapped memory");
         stream->putBe32(memoryCount);
         for (const auto& it : mMemoryInfo) {
             if (!it.second.ptr) {
@@ -377,7 +536,6 @@ class VkDecoderGlobalState::Impl {
         // Set up VK structs to snapshot other Vulkan objects
         // TODO(b/323064243): group all images from the same device and reuse queue / command pool
 
-        VERBOSE("snapshot save: image content");
         std::vector<VkImage> sortedBoxedImages;
         for (const auto& imageIte : mImageInfo) {
             sortedBoxedImages.push_back(unboxed_to_boxed_non_dispatchable_VkImage(imageIte.first));
@@ -388,7 +546,7 @@ class VkDecoderGlobalState::Impl {
         for (const auto& boxedImage : sortedBoxedImages) {
             auto unboxedImage = try_unbox_VkImage(boxedImage);
             if (unboxedImage == VK_NULL_HANDLE) {
-                // TODO(b/294277842): should return an error here.
+                //TODO(b/294277842): should return an error here.
                 continue;
             }
             const ImageInfo& imageInfo = mImageInfo[unboxedImage];
@@ -405,7 +563,6 @@ class VkDecoderGlobalState::Impl {
         }
 
         // snapshot buffers
-        VERBOSE("snapshot save: buffers");
         std::vector<VkBuffer> sortedBoxedBuffers;
         for (const auto& bufferIte : mBufferInfo) {
             sortedBoxedBuffers.push_back(
@@ -415,7 +572,7 @@ class VkDecoderGlobalState::Impl {
         for (const auto& boxedBuffer : sortedBoxedBuffers) {
             auto unboxedBuffer = try_unbox_VkBuffer(boxedBuffer);
             if (unboxedBuffer == VK_NULL_HANDLE) {
-                // TODO(b/294277842): should return an error here.
+                //TODO(b/294277842): should return an error here.
                 continue;
             }
             const BufferInfo& bufferInfo = mBufferInfo[unboxedBuffer];
@@ -431,7 +588,6 @@ class VkDecoderGlobalState::Impl {
         }
 
         // snapshot descriptors
-        VERBOSE("snapshot save: descriptors");
         std::vector<VkDescriptorPool> sortedBoxedDescriptorPools;
         for (const auto& descriptorPoolIte : mDescriptorPoolInfo) {
             auto boxed =
@@ -444,7 +600,7 @@ class VkDecoderGlobalState::Impl {
             const DescriptorPoolInfo& poolInfo = mDescriptorPoolInfo[unboxedDescriptorPool];
 
             for (uint64_t poolId : poolInfo.poolIds) {
-                BoxedHandleInfo* setHandleInfo = sBoxedHandleManager.get(poolId);
+                DispatchableHandleInfo<uint64_t>* setHandleInfo = sBoxedHandleManager.get(poolId);
                 bool allocated = setHandleInfo->underlying != 0;
                 stream->putByte(allocated);
                 if (!allocated) {
@@ -489,10 +645,10 @@ class VkDecoderGlobalState::Impl {
                 // regardless, we might hit a Vulkan validation error because the new image might
                 // have the "usage" flag that is unsuitable to bind to descriptors.
                 std::vector<std::pair<int, int>> validWriteIndices;
-                for (int bindingIdx = 0; bindingIdx < (int)descriptorSetInfo.allWrites.size();
+                for (int bindingIdx = 0; bindingIdx < descriptorSetInfo.allWrites.size();
                      bindingIdx++) {
                     for (int bindingElemIdx = 0;
-                         bindingElemIdx < (int)descriptorSetInfo.allWrites[bindingIdx].size();
+                         bindingElemIdx < descriptorSetInfo.allWrites[bindingIdx].size();
                          bindingElemIdx++) {
                         const auto& entry = descriptorSetInfo.allWrites[bindingIdx][bindingElemIdx];
                         if (entry.writeType == DescriptorSetInfo::DescriptorWriteType::Empty) {
@@ -500,7 +656,7 @@ class VkDecoderGlobalState::Impl {
                         }
                         int dependencyObjCount =
                             descriptorDependencyObjectCount(entry.descriptorType);
-                        if ((int)entry.alives.size() < dependencyObjCount) {
+                        if (entry.alives.size() < dependencyObjCount) {
                             continue;
                         }
                         bool isValid = true;
@@ -568,7 +724,6 @@ class VkDecoderGlobalState::Impl {
         }
 
         // Fences
-        VERBOSE("snapshot save: fences");
         std::vector<VkFence> unsignaledFencesBoxed;
         for (const auto& fence : mFenceInfo) {
             if (!fence.second.boxed) {
@@ -584,26 +739,20 @@ class VkDecoderGlobalState::Impl {
         stream->putBe64(unsignaledFencesBoxed.size());
         stream->write(unsignaledFencesBoxed.data(), unsignaledFencesBoxed.size() * sizeof(VkFence));
         mSnapshotState = SnapshotState::Normal;
-        VERBOSE("VulkanSnapshots save (end)");
     }
 
     void load(android::base::Stream* stream, GfxApiLogger& gfxLogger,
               HealthMonitor<>* healthMonitor) {
         // assume that we already destroyed all instances
         // from FrameBuffer's onLoad method.
-        VERBOSE("VulkanSnapshots load (begin)");
 
         // destroy all current internal data structures
-        VERBOSE("snapshot load: setup internal structures");
+        clear();
+        mSnapshotState = SnapshotState::Loading;
+
+        // This needs to happen before the replay in the decoder so that virtio gpu context ids
+        // are available for operations involving `ExternalObjectManager`.
         {
-            std::lock_guard<std::mutex> lock(mMutex);
-
-            clearLocked();
-
-            mSnapshotState = SnapshotState::Loading;
-
-            // This needs to happen before the replay in the decoder so that virtio gpu context ids
-            // are available for operations involving `ExternalObjectManager`.
             mSnapshotLoadVkDeviceToVirtioCpuContextId.emplace();
             const uint64_t count = stream->getBe64();
             for (uint64_t i = 0; i < count; i++) {
@@ -614,242 +763,238 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        // Replay command stream:
-        VERBOSE("snapshot load: replay command stream");
-        {
-            std::vector<uint64_t> handleReplayBuffer;
-            std::vector<uint8_t> decoderReplayBuffer;
-            VkDecoderSnapshot::loadReplayBuffers(stream, &handleReplayBuffer, &decoderReplayBuffer);
+        android::base::BumpPool bumpPool;
+        // this part will replay in the decoder
+        snapshot()->load(stream, gfxLogger, healthMonitor);
+        // load mapped memory
+        uint32_t memoryCount = stream->getBe32();
+        for (uint32_t i = 0; i < memoryCount; i++) {
+            VkDeviceMemory boxedMemory = reinterpret_cast<VkDeviceMemory>(stream->getBe64());
+            VkDeviceMemory unboxedMemory = unbox_VkDeviceMemory(boxedMemory);
+            auto it = mMemoryInfo.find(unboxedMemory);
+            if (it == mMemoryInfo.end()) {
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                    << "Snapshot load failure: cannot find memory handle for " << boxedMemory;
+            }
+            VkDeviceSize size = stream->getBe64();
+            if (size != it->second.size || !it->second.ptr) {
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                    << "Snapshot load failure: memory size does not match for " << boxedMemory;
+            }
+            stream->read(it->second.ptr, size);
+        }
+        // Set up VK structs to snapshot other Vulkan objects
+        // TODO(b/323064243): group all images from the same device and reuse queue / command pool
 
-            sBoxedHandleManager.replayHandles(handleReplayBuffer);
-
-            VkDecoder decoderForLoading;
-            // A decoder that is set for snapshot load will load up the created handles first,
-            // if any, allowing us to 'catch' the results as they are decoded.
-            decoderForLoading.setForSnapshotLoad(true);
-            TrivialStream trivialStream;
-
-            // TODO: This needs to be the puid seqno ptr
-            auto resources = ProcessResources::create();
-            VkDecoderContext context = {
-                .processName = nullptr,
-                .gfxApiLogger = &gfxLogger,
-                .healthMonitor = healthMonitor,
-            };
-            decoderForLoading.decode(decoderReplayBuffer.data(), decoderReplayBuffer.size(),
-                                     &trivialStream, resources.get(), context);
+        std::vector<VkImage> sortedBoxedImages;
+        for (const auto& imageIte : mImageInfo) {
+            sortedBoxedImages.push_back(unboxed_to_boxed_non_dispatchable_VkImage(imageIte.first));
+        }
+        sort(sortedBoxedImages.begin(), sortedBoxedImages.end());
+        for (const auto& boxedImage : sortedBoxedImages) {
+            auto unboxedImage = unbox_VkImage(boxedImage);
+            ImageInfo& imageInfo = mImageInfo[unboxedImage];
+            if (imageInfo.memory == VK_NULL_HANDLE) {
+                continue;
+            }
+            // Playback doesn't recover image layout. We need to do it here.
+            //
+            // Layout transform was done by vkCmdPipelineBarrier but we don't record such command
+            // directly. Instead, we memorize the current layout and add our own
+            // vkCmdPipelineBarrier after load.
+            //
+            // We do the layout transform in loadImageContent. There are still use cases where it
+            // should recover the layout but does not.
+            //
+            // TODO(b/323059453): fix corner cases when image contents cannot be properly loaded.
+            imageInfo.layout = static_cast<VkImageLayout>(stream->getBe32());
+            StateBlock stateBlock = createSnapshotStateBlock(imageInfo.device);
+            // TODO(b/294277842): make sure the queue is empty before using.
+            loadImageContent(stream, &stateBlock, unboxedImage, &imageInfo);
+            releaseSnapshotStateBlock(&stateBlock);
         }
 
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-
-            // load mapped memory
-            VERBOSE("snapshot load: mapped memory");
-            uint32_t memoryCount = stream->getBe32();
-            for (uint32_t i = 0; i < memoryCount; i++) {
-                VkDeviceMemory boxedMemory = reinterpret_cast<VkDeviceMemory>(stream->getBe64());
-                VkDeviceMemory unboxedMemory = unbox_VkDeviceMemory(boxedMemory);
-                auto it = mMemoryInfo.find(unboxedMemory);
-                if (it == mMemoryInfo.end()) {
-                    GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-                        << "Snapshot load failure: cannot find memory handle for " << boxedMemory;
-                }
-                VkDeviceSize size = stream->getBe64();
-                if (size != it->second.size || !it->second.ptr) {
-                    GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-                        << "Snapshot load failure: memory size does not match for " << boxedMemory;
-                }
-                stream->read(it->second.ptr, size);
+        // snapshot buffers
+        std::vector<VkBuffer> sortedBoxedBuffers;
+        for (const auto& bufferIte : mBufferInfo) {
+            sortedBoxedBuffers.push_back(
+                unboxed_to_boxed_non_dispatchable_VkBuffer(bufferIte.first));
+        }
+        sort(sortedBoxedBuffers.begin(), sortedBoxedBuffers.end());
+        for (const auto& boxedBuffer : sortedBoxedBuffers) {
+            auto unboxedBuffer = unbox_VkBuffer(boxedBuffer);
+            const BufferInfo& bufferInfo = mBufferInfo[unboxedBuffer];
+            if (bufferInfo.memory == VK_NULL_HANDLE) {
+                continue;
             }
-            // Set up VK structs to snapshot other Vulkan objects
-            // TODO(b/323064243): group all images from the same device and reuse queue / command
-            // pool
+            // TODO: add a special case for host mapped memory
+            StateBlock stateBlock = createSnapshotStateBlock(bufferInfo.device);
+            // TODO(b/294277842): make sure the queue is empty before using.
+            loadBufferContent(stream, &stateBlock, unboxedBuffer, &bufferInfo);
+            releaseSnapshotStateBlock(&stateBlock);
+        }
 
-            VERBOSE("snapshot load: image content");
-            std::vector<VkImage> sortedBoxedImages;
-            for (const auto& imageIte : mImageInfo) {
-                sortedBoxedImages.push_back(
-                    unboxed_to_boxed_non_dispatchable_VkImage(imageIte.first));
-            }
-            sort(sortedBoxedImages.begin(), sortedBoxedImages.end());
-            for (const auto& boxedImage : sortedBoxedImages) {
-                auto unboxedImage = unbox_VkImage(boxedImage);
-                ImageInfo& imageInfo = mImageInfo[unboxedImage];
-                if (imageInfo.memory == VK_NULL_HANDLE) {
+        // snapshot descriptors
+        std::vector<VkDescriptorPool> sortedBoxedDescriptorPools;
+        for (const auto& descriptorPoolIte : mDescriptorPoolInfo) {
+            auto boxed =
+                unboxed_to_boxed_non_dispatchable_VkDescriptorPool(descriptorPoolIte.first);
+            sortedBoxedDescriptorPools.push_back(boxed);
+        }
+        sort(sortedBoxedDescriptorPools.begin(), sortedBoxedDescriptorPools.end());
+        for (const auto& boxedDescriptorPool : sortedBoxedDescriptorPools) {
+            auto unboxedDescriptorPool = unbox_VkDescriptorPool(boxedDescriptorPool);
+            const DescriptorPoolInfo& poolInfo = mDescriptorPoolInfo[unboxedDescriptorPool];
+
+            std::vector<VkDescriptorSetLayout> layouts;
+            std::vector<uint64_t> poolIds;
+            std::vector<VkWriteDescriptorSet> writeDescriptorSets;
+            std::vector<uint32_t> writeStartingIndices;
+
+            // Temporary structures for the pointers in VkWriteDescriptorSet.
+            // Use unique_ptr so that the pointers don't change when vector resizes.
+            std::vector<std::unique_ptr<VkDescriptorImageInfo>> tmpImageInfos;
+            std::vector<std::unique_ptr<VkDescriptorBufferInfo>> tmpBufferInfos;
+            std::vector<std::unique_ptr<VkBufferView>> tmpBufferViews;
+
+            for (uint64_t poolId : poolInfo.poolIds) {
+                bool allocated = stream->getByte();
+                if (!allocated) {
                     continue;
                 }
-                // Playback doesn't recover image layout. We need to do it here.
-                //
-                // Layout transform was done by vkCmdPipelineBarrier but we don't record such
-                // command directly. Instead, we memorize the current layout and add our own
-                // vkCmdPipelineBarrier after load.
-                //
-                // We do the layout transform in loadImageContent. There are still use cases where
-                // it should recover the layout but does not.
-                //
-                // TODO(b/323059453): fix corner cases when image contents cannot be properly
-                // loaded.
-                imageInfo.layout = static_cast<VkImageLayout>(stream->getBe32());
-                StateBlock stateBlock = createSnapshotStateBlock(imageInfo.device);
-                // TODO(b/294277842): make sure the queue is empty before using.
-                loadImageContent(stream, &stateBlock, unboxedImage, &imageInfo);
-                releaseSnapshotStateBlock(&stateBlock);
-            }
-
-            // snapshot buffers
-            VERBOSE("snapshot load: buffers");
-            std::vector<VkBuffer> sortedBoxedBuffers;
-            for (const auto& bufferIte : mBufferInfo) {
-                sortedBoxedBuffers.push_back(
-                    unboxed_to_boxed_non_dispatchable_VkBuffer(bufferIte.first));
-            }
-            sort(sortedBoxedBuffers.begin(), sortedBoxedBuffers.end());
-            for (const auto& boxedBuffer : sortedBoxedBuffers) {
-                auto unboxedBuffer = unbox_VkBuffer(boxedBuffer);
-                const BufferInfo& bufferInfo = mBufferInfo[unboxedBuffer];
-                if (bufferInfo.memory == VK_NULL_HANDLE) {
-                    continue;
-                }
-                // TODO: add a special case for host mapped memory
-                StateBlock stateBlock = createSnapshotStateBlock(bufferInfo.device);
-                // TODO(b/294277842): make sure the queue is empty before using.
-                loadBufferContent(stream, &stateBlock, unboxedBuffer, &bufferInfo);
-                releaseSnapshotStateBlock(&stateBlock);
-            }
-
-            // snapshot descriptors
-            VERBOSE("snapshot load: descriptors");
-            android::base::BumpPool bumpPool;
-            std::vector<VkDescriptorPool> sortedBoxedDescriptorPools;
-            for (const auto& descriptorPoolIte : mDescriptorPoolInfo) {
-                auto boxed =
-                    unboxed_to_boxed_non_dispatchable_VkDescriptorPool(descriptorPoolIte.first);
-                sortedBoxedDescriptorPools.push_back(boxed);
-            }
-            sort(sortedBoxedDescriptorPools.begin(), sortedBoxedDescriptorPools.end());
-            for (const auto& boxedDescriptorPool : sortedBoxedDescriptorPools) {
-                auto unboxedDescriptorPool = unbox_VkDescriptorPool(boxedDescriptorPool);
-                const DescriptorPoolInfo& poolInfo = mDescriptorPoolInfo[unboxedDescriptorPool];
-
-                std::vector<VkDescriptorSetLayout> layouts;
-                std::vector<uint64_t> poolIds;
-                std::vector<VkWriteDescriptorSet> writeDescriptorSets;
-                std::vector<uint32_t> writeStartingIndices;
-
-                // Temporary structures for the pointers in VkWriteDescriptorSet.
-                // Use unique_ptr so that the pointers don't change when vector resizes.
-                std::vector<std::unique_ptr<VkDescriptorImageInfo>> tmpImageInfos;
-                std::vector<std::unique_ptr<VkDescriptorBufferInfo>> tmpBufferInfos;
-                std::vector<std::unique_ptr<VkBufferView>> tmpBufferViews;
-
-                for (uint64_t poolId : poolInfo.poolIds) {
-                    bool allocated = stream->getByte();
-                    if (!allocated) {
-                        continue;
+                poolIds.push_back(poolId);
+                writeStartingIndices.push_back(writeDescriptorSets.size());
+                VkDescriptorSetLayout boxedLayout = (VkDescriptorSetLayout)stream->getBe64();
+                layouts.push_back(unbox_VkDescriptorSetLayout(boxedLayout));
+                uint64_t validWriteCount = stream->getBe64();
+                for (int write = 0; write < validWriteCount; write++) {
+                    uint32_t binding = stream->getBe32();
+                    uint32_t arrayElement = stream->getBe32();
+                    DescriptorSetInfo::DescriptorWriteType writeType =
+                        static_cast<DescriptorSetInfo::DescriptorWriteType>(stream->getBe32());
+                    VkDescriptorType descriptorType =
+                        static_cast<VkDescriptorType>(stream->getBe32());
+                    VkWriteDescriptorSet writeDescriptorSet = {
+                        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        .dstSet = (VkDescriptorSet)poolId,
+                        .dstBinding = binding,
+                        .dstArrayElement = arrayElement,
+                        .descriptorCount = 1,
+                        .descriptorType = descriptorType,
+                    };
+                    switch (writeType) {
+                        case DescriptorSetInfo::DescriptorWriteType::ImageInfo: {
+                            tmpImageInfos.push_back(std::make_unique<VkDescriptorImageInfo>());
+                            writeDescriptorSet.pImageInfo = tmpImageInfos.back().get();
+                            VkDescriptorImageInfo& imageInfo = *tmpImageInfos.back();
+                            stream->read(&imageInfo, sizeof(imageInfo));
+                            imageInfo.imageView = descriptorTypeContainsImage(descriptorType)
+                                                      ? unbox_VkImageView(imageInfo.imageView)
+                                                      : 0;
+                            imageInfo.sampler = descriptorTypeContainsSampler(descriptorType)
+                                                    ? unbox_VkSampler(imageInfo.sampler)
+                                                    : 0;
+                        } break;
+                        case DescriptorSetInfo::DescriptorWriteType::BufferInfo: {
+                            tmpBufferInfos.push_back(std::make_unique<VkDescriptorBufferInfo>());
+                            writeDescriptorSet.pBufferInfo = tmpBufferInfos.back().get();
+                            VkDescriptorBufferInfo& bufferInfo = *tmpBufferInfos.back();
+                            stream->read(&bufferInfo, sizeof(bufferInfo));
+                            bufferInfo.buffer = unbox_VkBuffer(bufferInfo.buffer);
+                        } break;
+                        case DescriptorSetInfo::DescriptorWriteType::BufferView: {
+                            tmpBufferViews.push_back(std::make_unique<VkBufferView>());
+                            writeDescriptorSet.pTexelBufferView = tmpBufferViews.back().get();
+                            VkBufferView& bufferView = *tmpBufferViews.back();
+                            stream->read(&bufferView, sizeof(bufferView));
+                            bufferView = unbox_VkBufferView(bufferView);
+                        } break;
+                        case DescriptorSetInfo::DescriptorWriteType::InlineUniformBlock:
+                        case DescriptorSetInfo::DescriptorWriteType::AccelerationStructure:
+                            // TODO
+                            GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                                << "Encountered pending inline uniform block or acceleration "
+                                   "structure "
+                                   "desc write, abort (NYI)";
+                        default:
+                            break;
                     }
-                    poolIds.push_back(poolId);
-                    writeStartingIndices.push_back(writeDescriptorSets.size());
-                    VkDescriptorSetLayout boxedLayout = (VkDescriptorSetLayout)stream->getBe64();
-                    layouts.push_back(unbox_VkDescriptorSetLayout(boxedLayout));
-                    uint64_t validWriteCount = stream->getBe64();
-                    for (uint64_t write = 0; write < validWriteCount; write++) {
-                        uint32_t binding = stream->getBe32();
-                        uint32_t arrayElement = stream->getBe32();
-                        DescriptorSetInfo::DescriptorWriteType writeType =
-                            static_cast<DescriptorSetInfo::DescriptorWriteType>(stream->getBe32());
-                        VkDescriptorType descriptorType =
-                            static_cast<VkDescriptorType>(stream->getBe32());
-                        VkWriteDescriptorSet writeDescriptorSet = {
-                            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                            .dstSet = (VkDescriptorSet)poolId,
-                            .dstBinding = binding,
-                            .dstArrayElement = arrayElement,
-                            .descriptorCount = 1,
-                            .descriptorType = descriptorType,
-                        };
-                        switch (writeType) {
-                            case DescriptorSetInfo::DescriptorWriteType::ImageInfo: {
-                                tmpImageInfos.push_back(std::make_unique<VkDescriptorImageInfo>());
-                                writeDescriptorSet.pImageInfo = tmpImageInfos.back().get();
-                                VkDescriptorImageInfo& imageInfo = *tmpImageInfos.back();
-                                stream->read(&imageInfo, sizeof(imageInfo));
-                                imageInfo.imageView = descriptorTypeContainsImage(descriptorType)
-                                                          ? unbox_VkImageView(imageInfo.imageView)
-                                                          : 0;
-                                imageInfo.sampler = descriptorTypeContainsSampler(descriptorType)
-                                                        ? unbox_VkSampler(imageInfo.sampler)
-                                                        : 0;
-                            } break;
-                            case DescriptorSetInfo::DescriptorWriteType::BufferInfo: {
-                                tmpBufferInfos.push_back(
-                                    std::make_unique<VkDescriptorBufferInfo>());
-                                writeDescriptorSet.pBufferInfo = tmpBufferInfos.back().get();
-                                VkDescriptorBufferInfo& bufferInfo = *tmpBufferInfos.back();
-                                stream->read(&bufferInfo, sizeof(bufferInfo));
-                                bufferInfo.buffer = unbox_VkBuffer(bufferInfo.buffer);
-                            } break;
-                            case DescriptorSetInfo::DescriptorWriteType::BufferView: {
-                                tmpBufferViews.push_back(std::make_unique<VkBufferView>());
-                                writeDescriptorSet.pTexelBufferView = tmpBufferViews.back().get();
-                                VkBufferView& bufferView = *tmpBufferViews.back();
-                                stream->read(&bufferView, sizeof(bufferView));
-                                bufferView = unbox_VkBufferView(bufferView);
-                            } break;
-                            case DescriptorSetInfo::DescriptorWriteType::InlineUniformBlock:
-                            case DescriptorSetInfo::DescriptorWriteType::AccelerationStructure:
-                                // TODO
-                                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-                                    << "Encountered pending inline uniform block or acceleration "
-                                       "structure "
-                                       "desc write, abort (NYI)";
-                            default:
-                                break;
-                        }
-                        writeDescriptorSets.push_back(writeDescriptorSet);
-                    }
+                    writeDescriptorSets.push_back(writeDescriptorSet);
                 }
-                std::vector<uint32_t> whichPool(poolIds.size(), 0);
-                std::vector<uint32_t> pendingAlloc(poolIds.size(), true);
+            }
+            std::vector<uint32_t> whichPool(poolIds.size(), 0);
+            std::vector<uint32_t> pendingAlloc(poolIds.size(), true);
 
-                const auto& device = poolInfo.device;
-                const auto& deviceInfo = android::base::find(mDeviceInfo, device);
-                VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
-                on_vkQueueCommitDescriptorSetUpdatesGOOGLELocked(
-                    &bumpPool, nullptr, dvk, device, 1, &unboxedDescriptorPool, poolIds.size(),
-                    layouts.data(), poolIds.data(), whichPool.data(), pendingAlloc.data(),
-                    writeStartingIndices.data(), writeDescriptorSets.size(),
-                    writeDescriptorSets.data());
+            const auto& device = poolInfo.device;
+            const auto& deviceInfo = android::base::find(mDeviceInfo, device);
+            VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
+            on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
+                &bumpPool, nullptr, dvk, device, 1, &unboxedDescriptorPool, poolIds.size(),
+                layouts.data(), poolIds.data(), whichPool.data(), pendingAlloc.data(),
+                writeStartingIndices.data(), writeDescriptorSets.size(),
+                writeDescriptorSets.data());
+        }
+        // Fences
+        uint64_t fenceCount = stream->getBe64();
+        std::vector<VkFence> unsignaledFencesBoxed(fenceCount);
+        stream->read(unsignaledFencesBoxed.data(), fenceCount * sizeof(VkFence));
+        for (VkFence boxedFence : unsignaledFencesBoxed) {
+            VkFence unboxedFence = unbox_VkFence(boxedFence);
+            auto it = mFenceInfo.find(unboxedFence);
+            if (it == mFenceInfo.end()) {
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                    << "Snapshot load failure: unrecognized VkFence";
             }
-
-            // Fences
-            VERBOSE("snapshot load: fences");
-            uint64_t fenceCount = stream->getBe64();
-            std::vector<VkFence> unsignaledFencesBoxed(fenceCount);
-            stream->read(unsignaledFencesBoxed.data(), fenceCount * sizeof(VkFence));
-            for (VkFence boxedFence : unsignaledFencesBoxed) {
-                VkFence unboxedFence = unbox_VkFence(boxedFence);
-                auto it = mFenceInfo.find(unboxedFence);
-                if (it == mFenceInfo.end()) {
-                    GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-                        << "Snapshot load failure: unrecognized VkFence";
-                }
-                const auto& device = it->second.device;
-                const auto& deviceInfo = android::base::find(mDeviceInfo, device);
-                VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
-                dvk->vkResetFences(device, 1, &unboxedFence);
-            }
-#ifdef CONFIG_AEMU
-            if (!mInstanceInfo.empty()) {
-                get_emugl_vm_operations().setStatSnapshotUseVulkan();
-            }
+            const auto& device = it->second.device;
+            const auto& deviceInfo = android::base::find(mDeviceInfo, device);
+            VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
+            dvk->vkResetFences(device, 1, &unboxedFence);
+        }
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_SUPPORT
+        if (!mInstanceInfo.empty()) {
+            get_emugl_vm_operations().setStatSnapshotUseVulkan();
+        }
 #endif
 
-            mSnapshotState = SnapshotState::Normal;
-        }
-        VERBOSE("VulkanSnapshots load (end)");
+        mSnapshotState = SnapshotState::Normal;
     }
 
-    std::optional<uint32_t> getContextIdForDeviceLocked(VkDevice device) REQUIRES(mMutex) {
+    void lock() { mLock.lock(); }
+
+    void unlock() { mLock.unlock(); }
+
+    size_t setCreatedHandlesForSnapshotLoad(const unsigned char* buffer) {
+        size_t consumed = 0;
+
+        if (!buffer) return consumed;
+
+        uint32_t bufferSize = *(uint32_t*)buffer;
+
+        consumed += 4;
+
+        uint32_t handleCount = bufferSize / 8;
+        VKDGS_LOG("incoming handle count: %u", handleCount);
+
+        uint64_t* handles = (uint64_t*)(buffer + 4);
+
+        mCreatedHandlesForSnapshotLoad.clear();
+        mCreatedHandlesForSnapshotLoadIndex = 0;
+
+        for (uint32_t i = 0; i < handleCount; ++i) {
+            VKDGS_LOG("handle to load: 0x%llx", (unsigned long long)(uintptr_t)handles[i]);
+            mCreatedHandlesForSnapshotLoad.push_back(handles[i]);
+            consumed += 8;
+        }
+
+        return consumed;
+    }
+
+    void clearCreatedHandlesForSnapshotLoad() {
+        mCreatedHandlesForSnapshotLoad.clear();
+        mCreatedHandlesForSnapshotLoadIndex = 0;
+    }
+
+    std::optional<uint32_t> getContextIdForDeviceLocked(VkDevice device) {
         auto deviceInfoIt = mDeviceInfo.find(device);
         if (deviceInfoIt == mDeviceInfo.end()) {
             return std::nullopt;
@@ -921,32 +1066,33 @@ class VkDecoderGlobalState::Impl {
         }
 
 #if defined(__APPLE__)
-        if (m_vkEmulation->supportsMoltenVk()) {
+        if (m_emu->instanceSupportsMoltenVK) {
             createInfoFiltered.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
         }
 #endif
 
-#if defined(__linux__)
-        // TODO(b/401005629) always lock before the call on linux
-        const bool doLockEarly = true;
-#else
-        const bool swiftshader =
+        // bug: 155795731
+        bool swiftshader =
             (android::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD").compare("swiftshader") ==
              0);
-        // b/155795731: swiftshader needs to lock early.
-        const bool doLockEarly = swiftshader;
-#endif
-        VkResult res = VK_SUCCESS;
-        if (!doLockEarly) {
-            res = m_vk->vkCreateInstance(&createInfoFiltered, pAllocator, pInstance);
+        std::unique_ptr<std::lock_guard<std::recursive_mutex>> lock = nullptr;
+
+        if (swiftshader) {
+            if (mLogging) {
+                INFO("%s: acquire lock", __func__);
+            }
+            lock = std::make_unique<std::lock_guard<std::recursive_mutex>>(mLock);
         }
-        std::lock_guard<std::mutex> lock(mMutex);
-        if (doLockEarly) {
-            res = m_vk->vkCreateInstance(&createInfoFiltered, pAllocator, pInstance);
-        }
+
+        VkResult res = m_vk->vkCreateInstance(&createInfoFiltered, pAllocator, pInstance);
+
         if (res != VK_SUCCESS) {
             WARN("Failed to create Vulkan instance: %s.", string_VkResult(res));
             return res;
+        }
+
+        if (!swiftshader) {
+            lock = std::make_unique<std::lock_guard<std::recursive_mutex>>(mLock);
         }
 
         InstanceInfo info;
@@ -966,9 +1112,14 @@ class VkDecoderGlobalState::Impl {
         INFO("Created VkInstance:%p for application:%s engine:%s.", *pInstance,
              info.applicationName.c_str(), info.engineName.c_str());
 
-#ifdef CONFIG_AEMU
-        m_vkEmulation->getCallbacks().registerVulkanInstance((uint64_t)*pInstance,
-                                                             info.applicationName.c_str());
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_SUPPORT
+        // TODO: bug 129484301
+        if (!m_emu->features.VulkanSnapshots.enabled ||
+            (kSnapshotAppAllowList.find(info.applicationName) == kSnapshotAppAllowList.end() &&
+             kSnapshotEngineAllowList.find(info.engineName) == kSnapshotEngineAllowList.end())) {
+            get_emugl_vm_operations().setSkipSnapshotSave(true);
+            get_emugl_vm_operations().setSkipSnapshotSaveReason(SNAPSHOT_SKIP_UNSUPPORTED_VK_APP);
+        }
 #endif
         // Box it up
         VkInstance boxed = new_boxed_VkInstance(*pInstance, nullptr, true /* own dispatch */);
@@ -984,28 +1135,23 @@ class VkDecoderGlobalState::Impl {
         *pInstance = (VkInstance)info.boxed;
 
         if (vkCleanupEnabled()) {
-            m_vkEmulation->getCallbacks().registerProcessCleanupCallback(
-                unbox_VkInstance(boxed), [this, boxed] {
-                    if (snapshotsEnabled()) {
-                        snapshot()->vkDestroyInstance(nullptr, nullptr, nullptr, 0, boxed, nullptr);
-                    }
-                    vkDestroyInstanceImpl(unbox_VkInstance(boxed), nullptr);
-                });
+            m_emu->callbacks.registerProcessCleanupCallback(unbox_VkInstance(boxed), [this, boxed] {
+                if (snapshotsEnabled()) {
+                    snapshot()->vkDestroyInstance(nullptr, nullptr, nullptr, 0, boxed, nullptr);
+                }
+                vkDestroyInstanceImpl(unbox_VkInstance(boxed), nullptr);
+            });
         }
 
-        return VK_SUCCESS;
-    }
-
-    void processDelayedRemovesForDevice(VkDevice device) EXCLUDES(mMutex) {
-        sBoxedHandleManager.processDelayedRemoves(device);
+        return res;
     }
 
     void vkDestroyInstanceImpl(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
-        std::vector<VkDevice> devicesToDestroy;
-
-        // Get the list of devices to destroy inside the lock ...
+        // Do delayed removes out of the lock, but get the list of devices to destroy inside the
+        // lock.
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            std::vector<VkDevice> devicesToDestroy;
 
             for (auto it : mDeviceToPhysicalDevice) {
                 auto* otherInstance = android::base::find(mPhysicalDeviceToInstance, it.second);
@@ -1014,18 +1160,16 @@ class VkDecoderGlobalState::Impl {
                     devicesToDestroy.push_back(it.first);
                 }
             }
-        }
 
-        // ... but process the delayed remove callbacks out of the lock as callbacks may
-        // call into `VkDecoderGlobalState` methods.
-        for (auto device : devicesToDestroy) {
-            processDelayedRemovesForDevice(device);
+            for (auto device : devicesToDestroy) {
+                sBoxedHandleManager.processDelayedRemovesGlobalStateLocked(device);
+            }
         }
 
         InstanceObjects instanceObjects;
 
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             extractInstanceAndDependenciesLocked(instance, instanceObjects);
         }
 
@@ -1044,7 +1188,7 @@ class VkDecoderGlobalState::Impl {
         }
         // The instance should not be used after vkDestroyInstanceImpl is called,
         // remove it from the cleanup callback mapping.
-        m_vkEmulation->getCallbacks().unregisterProcessCleanupCallback(instance);
+        m_emu->callbacks.unregisterProcessCleanupCallback(instance);
 
         vkDestroyInstanceImpl(instance, pAllocator);
     }
@@ -1073,9 +1217,7 @@ class VkDecoderGlobalState::Impl {
 
     void FilterPhysicalDevicesLocked(VkInstance instance, VulkanDispatch* vk,
                                      std::vector<VkPhysicalDevice>& toFilterPhysicalDevices) {
-        if (m_vkEmulation->supportsGetPhysicalDeviceProperties2()) {
-            const auto emulationPhysicalDeviceUuid = *m_vkEmulation->getDeviceUuid();
-
+        if (m_emu->instanceSupportsGetPhysicalDeviceProperties2) {
             PFN_vkGetPhysicalDeviceProperties2KHR getPhysdevProps2Func =
                 vk_util::getVkInstanceProcAddrWithFallback<
                     vk_util::vk_fn_info::GetPhysicalDeviceProperties2>(
@@ -1089,7 +1231,7 @@ class VkDecoderGlobalState::Impl {
                 // Remove those devices whose UUIDs don't match the one in VkCommonOperations.
                 toFilterPhysicalDevices.erase(
                     std::remove_if(toFilterPhysicalDevices.begin(), toFilterPhysicalDevices.end(),
-                                   [&](VkPhysicalDevice physicalDevice) {
+                                   [getPhysdevProps2Func, this](VkPhysicalDevice physicalDevice) {
                                        // We can get the device UUID.
                                        VkPhysicalDeviceIDPropertiesKHR idProps = {
                                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES_KHR,
@@ -1101,7 +1243,7 @@ class VkDecoderGlobalState::Impl {
                                        };
                                        getPhysdevProps2Func(physicalDevice, &propsWithId);
 
-                                       return memcmp(emulationPhysicalDeviceUuid.data(),
+                                       return memcmp(m_emu->deviceInfo.idProps.deviceUUID,
                                                      idProps.deviceUUID, VK_UUID_SIZE) != 0;
                                    }),
                     toFilterPhysicalDevices.end());
@@ -1132,7 +1274,7 @@ class VkDecoderGlobalState::Impl {
             return res;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         FilterPhysicalDevicesLocked(instance, vk, physicalDevices);
 
@@ -1166,23 +1308,31 @@ class VkDecoderGlobalState::Impl {
                 physdevInfo.memoryPropertiesHelper =
                     std::make_unique<EmulatedPhysicalDeviceMemoryProperties>(
                         hostMemoryProperties,
-                        m_vkEmulation->getRepresentativeColorBufferMemoryTypeInfo()
-                            .hostMemoryTypeIndex,
+                        m_emu->representativeColorBufferMemoryTypeInfo->hostMemoryTypeIndex,
                         getFeatures());
 
-                std::vector<VkQueueFamilyProperties> queueFamilyProperties;
                 uint32_t queueFamilyPropCount = 0;
+
                 vk->vkGetPhysicalDeviceQueueFamilyProperties(physicalDevices[i],
                                                              &queueFamilyPropCount, nullptr);
-                queueFamilyProperties.resize((size_t)queueFamilyPropCount);
+
+                physdevInfo.queueFamilyProperties.resize((size_t)queueFamilyPropCount);
+
                 vk->vkGetPhysicalDeviceQueueFamilyProperties(
                     physicalDevices[i], &queueFamilyPropCount,
-                    queueFamilyProperties.data());
+                    physdevInfo.queueFamilyProperties.data());
 
-                physdevInfo.queuePropertiesHelper =
-                    std::make_unique<EmulatedPhysicalDeviceQueueProperties>(
-                        queueFamilyProperties,
-                        getFeatures());
+                // Override queueCount for the virtual queue to be provided with device creations
+                if (mEnableVirtualVkQueue) {
+                    for (VkQueueFamilyProperties& qfp : physdevInfo.queueFamilyProperties) {
+                        // Check if the queue requires a virtualized version. For Android, we need
+                        // 2 graphics queues on the same queue family.
+                        if ( (qfp.queueFlags & VK_QUEUE_GRAPHICS_BIT) && qfp.queueCount == 1 ) {
+                            qfp.queueCount = 2;
+                            physdevInfo.hasVirtualGraphicsQueues = true;
+                        }
+                    }
+                }
 
                 pPhysicalDevices[i] = (VkPhysicalDevice)physdevInfo.boxed;
             }
@@ -1201,11 +1351,8 @@ class VkDecoderGlobalState::Impl {
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
         vk->vkGetPhysicalDeviceFeatures(physicalDevice, pFeatures);
-
-        std::lock_guard<std::mutex> lock(mMutex);
-
-        pFeatures->textureCompressionETC2 |= enableEmulatedEtc2Locked(physicalDevice, vk);
-        pFeatures->textureCompressionASTC_LDR |= enableEmulatedAstcLocked(physicalDevice, vk);
+        pFeatures->textureCompressionETC2 |= enableEmulatedEtc2(physicalDevice, vk);
+        pFeatures->textureCompressionASTC_LDR |= enableEmulatedAstc(physicalDevice, vk);
     }
 
     void on_vkGetPhysicalDeviceFeatures2(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -1214,7 +1361,7 @@ class VkDecoderGlobalState::Impl {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* physdevInfo = android::base::find(mPhysdevInfo, physicalDevice);
         if (!physdevInfo) return;
@@ -1245,17 +1392,16 @@ class VkDecoderGlobalState::Impl {
             vk->vkGetPhysicalDeviceFeatures(physicalDevice, &pFeatures->features);
         }
 
-        pFeatures->features.textureCompressionETC2 |= enableEmulatedEtc2Locked(physicalDevice, vk);
-        pFeatures->features.textureCompressionASTC_LDR |=
-            enableEmulatedAstcLocked(physicalDevice, vk);
+        pFeatures->features.textureCompressionETC2 |= enableEmulatedEtc2(physicalDevice, vk);
+        pFeatures->features.textureCompressionASTC_LDR |= enableEmulatedAstc(physicalDevice, vk);
         VkPhysicalDeviceSamplerYcbcrConversionFeatures* ycbcrFeatures =
             vk_find_struct<VkPhysicalDeviceSamplerYcbcrConversionFeatures>(pFeatures);
         if (ycbcrFeatures != nullptr) {
-            ycbcrFeatures->samplerYcbcrConversion |= m_vkEmulation->isYcbcrEmulationEnabled();
+            ycbcrFeatures->samplerYcbcrConversion |= m_emu->enableYcbcrEmulation;
         }
 
         // Disable a set of Vulkan features if BypassVulkanDeviceFeatureOverrides is NOT enabled.
-        if (!m_vkEmulation->getFeatures().BypassVulkanDeviceFeatureOverrides.enabled) {
+        if (!m_emu->features.BypassVulkanDeviceFeatureOverrides.enabled) {
             VkPhysicalDeviceProtectedMemoryFeatures* protectedMemoryFeatures =
                 vk_find_struct<VkPhysicalDeviceProtectedMemoryFeatures>(pFeatures);
             if (protectedMemoryFeatures != nullptr) {
@@ -1278,7 +1424,7 @@ class VkDecoderGlobalState::Impl {
                 vulkan13Features->privateData = VK_FALSE;
             }
 
-            if (m_vkEmulation->getFeatures().VulkanBatchedDescriptorSetUpdate.enabled) {
+            if (m_emu->features.VulkanBatchedDescriptorSetUpdate.enabled) {
                 // Currently not supporting iub due to descriptor set optimization.
                 // TODO: fix the non-optimized descriptor set path and re-enable the features afterwads.
                 // b/372217918
@@ -1349,17 +1495,7 @@ class VkDecoderGlobalState::Impl {
             imageFormatInfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
             imageFormatInfo.format = CompressedImageInfo::getCompressedMipmapsFormat(format);
         }
-
-        auto* extImageFormatInfo =
-            vk_find_struct<VkPhysicalDeviceExternalImageFormatInfo>(pImageFormatInfo);
-
-        if (extImageFormatInfo &&
-            extImageFormatInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
-            const_cast<VkPhysicalDeviceExternalImageFormatInfo*>(extImageFormatInfo)->handleType =
-                m_vkEmulation->getDefaultExternalMemoryHandleType();
-        }
-
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* physdevInfo = android::base::find(mPhysdevInfo, physicalDevice);
         if (!physdevInfo) {
@@ -1404,6 +1540,8 @@ class VkDecoderGlobalState::Impl {
             return res;
         }
 
+        const VkPhysicalDeviceExternalImageFormatInfo* extImageFormatInfo =
+            vk_find_struct<VkPhysicalDeviceExternalImageFormatInfo>(pImageFormatInfo);
         VkExternalImageFormatProperties* extImageFormatProps =
             vk_find_struct<VkExternalImageFormatProperties>(pImageFormatProperties);
 
@@ -1444,73 +1582,50 @@ class VkDecoderGlobalState::Impl {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
-        enum class WhichFunc {
-            kGetPhysicalDeviceFormatProperties,
-            kGetPhysicalDeviceFormatProperties2,
-            kGetPhysicalDeviceFormatProperties2KHR,
-        };
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
-        auto func = WhichFunc::kGetPhysicalDeviceFormatProperties2KHR;
+        auto* physdevInfo = android::base::find(mPhysdevInfo, physicalDevice);
+        if (!physdevInfo) return;
 
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
+        auto instance = mPhysicalDeviceToInstance[physicalDevice];
+        auto* instanceInfo = android::base::find(mInstanceInfo, instance);
+        if (!instanceInfo) return;
 
-            auto* physdevInfo = android::base::find(mPhysdevInfo, physicalDevice);
-            if (!physdevInfo) return;
-
-            auto instance = mPhysicalDeviceToInstance[physicalDevice];
-            auto* instanceInfo = android::base::find(mInstanceInfo, instance);
-            if (!instanceInfo) return;
-
-            if (instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
-                physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
-                func = WhichFunc::kGetPhysicalDeviceFormatProperties2;
-            } else if (hasInstanceExtension(
-                           instance, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
-                func = WhichFunc::kGetPhysicalDeviceFormatProperties2KHR;
-            }
-        }
-
-        switch (func) {
-            case WhichFunc::kGetPhysicalDeviceFormatProperties2: {
-                getPhysicalDeviceFormatPropertiesCore<VkFormatProperties2>(
-                    [vk](VkPhysicalDevice physicalDevice, VkFormat format,
-                         VkFormatProperties2* pFormatProperties) {
-                        vk->vkGetPhysicalDeviceFormatProperties2(physicalDevice, format,
-                                                                 pFormatProperties);
-                    },
-                    vk, physicalDevice, format, pFormatProperties);
-                break;
-            }
-            case WhichFunc::kGetPhysicalDeviceFormatProperties2KHR: {
-                getPhysicalDeviceFormatPropertiesCore<VkFormatProperties2>(
-                    [vk](VkPhysicalDevice physicalDevice, VkFormat format,
-                         VkFormatProperties2* pFormatProperties) {
-                        vk->vkGetPhysicalDeviceFormatProperties2KHR(physicalDevice, format,
-                                                                    pFormatProperties);
-                    },
-                    vk, physicalDevice, format, pFormatProperties);
-                break;
-            }
-            case WhichFunc::kGetPhysicalDeviceFormatProperties: {
-                // No instance extension, fake it!!!!
-                if (pFormatProperties->pNext) {
-                    fprintf(stderr,
-                            "%s: Warning: Trying to use extension struct in "
-                            "vkGetPhysicalDeviceFormatProperties2 without having "
-                            "enabled the extension!!!!11111\n",
-                            __func__);
-                }
-                pFormatProperties->sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
-                getPhysicalDeviceFormatPropertiesCore<VkFormatProperties>(
-                    [vk](VkPhysicalDevice physicalDevice, VkFormat format,
-                         VkFormatProperties* pFormatProperties) {
-                        vk->vkGetPhysicalDeviceFormatProperties(physicalDevice, format,
+        if (instanceInfo->apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
+            physdevInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
+            getPhysicalDeviceFormatPropertiesCore<VkFormatProperties2>(
+                [vk](VkPhysicalDevice physicalDevice, VkFormat format,
+                     VkFormatProperties2* pFormatProperties) {
+                    vk->vkGetPhysicalDeviceFormatProperties2(physicalDevice, format,
+                                                             pFormatProperties);
+                },
+                vk, physicalDevice, format, pFormatProperties);
+        } else if (hasInstanceExtension(instance,
+                                        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+            getPhysicalDeviceFormatPropertiesCore<VkFormatProperties2>(
+                [vk](VkPhysicalDevice physicalDevice, VkFormat format,
+                     VkFormatProperties2* pFormatProperties) {
+                    vk->vkGetPhysicalDeviceFormatProperties2KHR(physicalDevice, format,
                                                                 pFormatProperties);
-                    },
-                    vk, physicalDevice, format, &pFormatProperties->formatProperties);
-                break;
+                },
+                vk, physicalDevice, format, pFormatProperties);
+        } else {
+            // No instance extension, fake it!!!!
+            if (pFormatProperties->pNext) {
+                fprintf(stderr,
+                        "%s: Warning: Trying to use extension struct in "
+                        "vkGetPhysicalDeviceFormatProperties2 without having "
+                        "enabled the extension!!!!11111\n",
+                        __func__);
             }
+            pFormatProperties->sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+            getPhysicalDeviceFormatPropertiesCore<VkFormatProperties>(
+                [vk](VkPhysicalDevice physicalDevice, VkFormat format,
+                     VkFormatProperties* pFormatProperties) {
+                    vk->vkGetPhysicalDeviceFormatProperties(physicalDevice, format,
+                                                            pFormatProperties);
+                },
+                vk, physicalDevice, format, &pFormatProperties->formatProperties);
         }
     }
 
@@ -1533,7 +1648,7 @@ class VkDecoderGlobalState::Impl {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* physdevInfo = android::base::find(mPhysdevInfo, physicalDevice);
         if (!physdevInfo) return;
@@ -1576,27 +1691,27 @@ class VkDecoderGlobalState::Impl {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        const bool requiresPropertyOverrides = mEnableVirtualVkQueue && pQueueFamilyProperties;
+        if (!requiresPropertyOverrides) {
+            // Can just use results from the driver
+            return vk->vkGetPhysicalDeviceQueueFamilyProperties(
+                physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
+        }
 
+        // Use cached queue family properties to accommodate for any property overrides/emulation
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         const PhysicalDeviceInfo* physicalDeviceInfo =
             android::base::find(mPhysdevInfo, physicalDevice);
-        if (!physicalDeviceInfo || !physicalDeviceInfo->queuePropertiesHelper) {
+        if (!physicalDeviceInfo) {
             ERR("Failed to find physical device info.");
             return;
         }
 
-        // Use queuePropertiesHelper to accommodate for any property overrides/emulation
-        const auto& properties =
-            physicalDeviceInfo->queuePropertiesHelper->getQueueFamilyProperties();
-        if (pQueueFamilyProperties) {
-            // Count is given by the client to define amount of space available
-            *pQueueFamilyPropertyCount =
-                std::min((uint32_t)properties.size(), *pQueueFamilyPropertyCount);
-            for (uint32_t i = 0; i < *pQueueFamilyPropertyCount; i++) {
-                pQueueFamilyProperties[i] = properties[i];
-            }
-        } else {
-            *pQueueFamilyPropertyCount = (uint32_t)properties.size();
+        const auto& properties = physicalDeviceInfo->queueFamilyProperties;
+        *pQueueFamilyPropertyCount =
+            std::min((uint32_t)properties.size(), *pQueueFamilyPropertyCount);
+        for (uint32_t i = 0; i < *pQueueFamilyPropertyCount; i++) {
+            pQueueFamilyProperties[i] = properties[i];
         }
     }
 
@@ -1607,33 +1722,33 @@ class VkDecoderGlobalState::Impl {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
-        if (pQueueFamilyProperties && pQueueFamilyProperties->pNext) {
-            // We need to call the driver version to fill in any pNext values
+        const bool requiresPropertyOverrides = mEnableVirtualVkQueue && pQueueFamilyProperties;
+        if (!requiresPropertyOverrides) {
+            // Can just use results from the driver
+            return vk->vkGetPhysicalDeviceQueueFamilyProperties2(
+                physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
+        }
+
+        if (pQueueFamilyProperties->pNext) {
+            // We still need to call the driver version to fill in any pNext values
             vk->vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, pQueueFamilyPropertyCount,
                                                           pQueueFamilyProperties);
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
-
+        // Use cached queue family properties to accommodate for any property overrides/emulation
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         const PhysicalDeviceInfo* physicalDeviceInfo =
             android::base::find(mPhysdevInfo, physicalDevice);
-        if (!physicalDeviceInfo || !physicalDeviceInfo->queuePropertiesHelper) {
+        if (!physicalDeviceInfo) {
             ERR("Failed to find physical device info.");
             return;
         }
 
-        // Use queuePropertiesHelper to accommodate for any property overrides/emulation
-        const auto& properties =
-            physicalDeviceInfo->queuePropertiesHelper->getQueueFamilyProperties();
-        if (pQueueFamilyProperties) {
-            // Count is given by the client to define amount of space available
-            *pQueueFamilyPropertyCount =
-                std::min((uint32_t)properties.size(), *pQueueFamilyPropertyCount);
-            for (uint32_t i = 0; i < *pQueueFamilyPropertyCount; i++) {
-                pQueueFamilyProperties[i].queueFamilyProperties = properties[i];
-            }
-        } else {
-            *pQueueFamilyPropertyCount = (uint32_t)properties.size();
+        const auto& properties = physicalDeviceInfo->queueFamilyProperties;
+        *pQueueFamilyPropertyCount =
+            std::min((uint32_t)properties.size(), *pQueueFamilyPropertyCount);
+        for (uint32_t i = 0; i < *pQueueFamilyPropertyCount; i++) {
+            pQueueFamilyProperties[i].queueFamilyProperties = properties[i];
         }
     }
 
@@ -1644,7 +1759,7 @@ class VkDecoderGlobalState::Impl {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* physicalDeviceInfo = android::base::find(mPhysdevInfo, physicalDevice);
         if (!physicalDeviceInfo) {
@@ -1662,8 +1777,6 @@ class VkDecoderGlobalState::Impl {
         VkPhysicalDeviceMemoryProperties2* pMemoryProperties) {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
-
-        std::lock_guard<std::mutex> lock(mMutex);
 
         auto* physicalDeviceInfo = android::base::find(mPhysdevInfo, physicalDevice);
         if (!physicalDeviceInfo) return;
@@ -1707,9 +1820,9 @@ class VkDecoderGlobalState::Impl {
         auto physicalDevice = unbox_VkPhysicalDevice(boxed_physicalDevice);
         auto vk = dispatch_VkPhysicalDevice(boxed_physicalDevice);
 
-        bool shouldPassthrough = !m_vkEmulation->isYcbcrEmulationEnabled();
+        bool shouldPassthrough = !m_emu->enableYcbcrEmulation;
 #if defined(__APPLE__)
-        shouldPassthrough = shouldPassthrough && !m_vkEmulation->supportsMoltenVk();
+        shouldPassthrough = shouldPassthrough && !m_emu->instanceSupportsMoltenVK;
 #endif
         if (shouldPassthrough) {
             return vk->vkEnumerateDeviceExtensionProperties(physicalDevice, pLayerName,
@@ -1727,7 +1840,7 @@ class VkDecoderGlobalState::Impl {
 
 #if defined(__APPLE__) && defined(VK_MVK_moltenvk)
         // Guest will check for VK_MVK_moltenvk extension for enabling AHB support
-        if (m_vkEmulation->supportsMoltenVk() &&
+        if (m_emu->instanceSupportsMoltenVK &&
             !hasDeviceExtension(properties, VK_MVK_MOLTENVK_EXTENSION_NAME)) {
             VkExtensionProperties mvk_props;
             strncpy(mvk_props.extensionName, VK_MVK_MOLTENVK_EXTENSION_NAME,
@@ -1737,7 +1850,7 @@ class VkDecoderGlobalState::Impl {
         }
 #endif
 
-        if (m_vkEmulation->isYcbcrEmulationEnabled() &&
+        if (m_emu->enableYcbcrEmulation &&
             !hasDeviceExtension(properties, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME)) {
             VkExtensionProperties ycbcr_props;
             strncpy(ycbcr_props.extensionName, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
@@ -1766,7 +1879,7 @@ class VkDecoderGlobalState::Impl {
             filteredDeviceExtensionNames(vk, physicalDevice, pCreateInfo->enabledExtensionCount,
                                          pCreateInfo->ppEnabledExtensionNames);
 
-        m_vkEmulation->getDeviceLostHelper().addNeededDeviceExtensions(&updatedDeviceExtensions);
+        m_emu->deviceLostHelper.addNeededDeviceExtensions(&updatedDeviceExtensions);
 
         uint32_t supportedFenceHandleTypes = 0;
         uint32_t supportedBinarySemaphoreHandleTypes = 0;
@@ -1797,7 +1910,7 @@ class VkDecoderGlobalState::Impl {
             nullptr,
             VK_TRUE,
         };
-        if (m_vkEmulation->supportsPrivateData()) {
+        if (m_emu->deviceInfo.supportsPrivateData) {
             VkPhysicalDevicePrivateDataFeatures* privateDataFeatures =
                 vk_find_struct<VkPhysicalDevicePrivateDataFeatures>(&createInfoFiltered);
             if (privateDataFeatures != nullptr) {
@@ -1819,7 +1932,7 @@ class VkDecoderGlobalState::Impl {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV,
             .diagnosticsConfig = VK_TRUE,
         };
-        if (m_vkEmulation->commandBufferCheckpointsEnabled()) {
+        if (m_emu->commandBufferCheckpointsSupportedAndRequested) {
             deviceDiagnosticsConfigFeatures.pNext = const_cast<void*>(createInfoFiltered.pNext);
             createInfoFiltered.pNext = &deviceDiagnosticsConfigFeatures;
         }
@@ -1835,8 +1948,7 @@ class VkDecoderGlobalState::Impl {
 
         if (auto* ycbcrFeatures = vk_find_struct<VkPhysicalDeviceSamplerYcbcrConversionFeatures>(
                 &createInfoFiltered)) {
-            if (m_vkEmulation->isYcbcrEmulationEnabled() &&
-                !m_vkEmulation->supportsSamplerYcbcrConversion()) {
+            if (m_emu->enableYcbcrEmulation && !m_emu->deviceInfo.supportsSamplerYcbcrConversion) {
                 ycbcrFeatures->samplerYcbcrConversion = VK_FALSE;
             }
         }
@@ -1849,18 +1961,6 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        VkDeviceQueueCreateInfo filteredQueueCreateInfo = {};
-        // Use VulkanVirtualQueue directly to avoid locking for hasVirtualGraphicsQueue call.
-        if (m_vkEmulation->getFeatures().VulkanVirtualQueue.enabled &&
-            (createInfoFiltered.queueCreateInfoCount == 1) &&
-            (createInfoFiltered.pQueueCreateInfos[0].queueCount == 2)) {
-            // In virtual secondary queue mode, we should filter the queue count
-            // value inside the device create info before calling the underlying driver.
-            filteredQueueCreateInfo = createInfoFiltered.pQueueCreateInfos[0];
-            filteredQueueCreateInfo.queueCount = 1;
-            createInfoFiltered.pQueueCreateInfos = &filteredQueueCreateInfo;
-        }
-
 #ifdef __APPLE__
 #ifndef VK_ENABLE_BETA_EXTENSIONS
         // TODO(b/349066492): Update Vulkan headers, stringhelpers and compilation parameters
@@ -1871,7 +1971,7 @@ class VkDecoderGlobalState::Impl {
         // Enable all portability features supported on the device
         VkPhysicalDevicePortabilitySubsetFeaturesKHR supportedPortabilityFeatures = {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR, nullptr};
-        if (m_vkEmulation->supportsMoltenVk()) {
+        if (m_emu->instanceSupportsMoltenVK) {
             VkPhysicalDeviceFeatures2 features2 = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                 .pNext = &supportedPortabilityFeatures,
@@ -1928,28 +2028,24 @@ class VkDecoderGlobalState::Impl {
         createInfoFiltered.enabledExtensionCount = (uint32_t)updatedDeviceExtensions.size();
         createInfoFiltered.ppEnabledExtensionNames = updatedDeviceExtensions.data();
 
-#if defined(__linux__)
-        // TODO(b/401005629) always lock before the call on linux
-        const bool doLockEarly = true;
-#else
-        const bool swiftshader =
+        // bug: 155795731
+        bool swiftshader =
             (android::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD").compare("swiftshader") ==
              0);
-        // b/155795731: swiftshader needs to lock early.
-        const bool doLockEarly = swiftshader;
-#endif
-        VkResult result = VK_SUCCESS;
-        if (!doLockEarly) {
-            result = vk->vkCreateDevice(physicalDevice, &createInfoFiltered, pAllocator, pDevice);
-        }
-        std::lock_guard<std::mutex> lock(mMutex);
-        if (doLockEarly) {
-            result = vk->vkCreateDevice(physicalDevice, &createInfoFiltered, pAllocator, pDevice);
+
+        std::unique_ptr<std::lock_guard<std::recursive_mutex>> lock = nullptr;
+
+        if (swiftshader) {
+            lock = std::make_unique<std::lock_guard<std::recursive_mutex>>(mLock);
         }
 
-        if (result != VK_SUCCESS) {
-            WARN("Failed to create VkDevice: %s.", string_VkResult(result));
-            return result;
+        VkResult result =
+            vk->vkCreateDevice(physicalDevice, &createInfoFiltered, pAllocator, pDevice);
+
+        if (result != VK_SUCCESS) return result;
+
+        if (!swiftshader) {
+            lock = std::make_unique<std::lock_guard<std::recursive_mutex>>(mLock);
         }
 
         mDeviceToPhysicalDevice[*pDevice] = physicalDevice;
@@ -1969,7 +2065,7 @@ class VkDecoderGlobalState::Impl {
         deviceInfo.emulateTextureEtc2 = emulateTextureEtc2;
         deviceInfo.emulateTextureAstc = emulateTextureAstc;
         deviceInfo.useAstcCpuDecompression =
-            m_vkEmulation->getAstcLdrEmulationMode() == AstcEmulationMode::Cpu &&
+            m_emu->astcLdrEmulationMode == AstcEmulationMode::Cpu &&
             AstcCpuDecompressor::get().available();
         deviceInfo.decompPipelines =
             std::make_unique<GpuDecompressionPipelineManager>(m_vk, *pDevice);
@@ -2000,7 +2096,7 @@ class VkDecoderGlobalState::Impl {
 
         VulkanDispatch* dispatch = dispatch_VkDevice(boxedDevice);
         init_vulkan_dispatch_from_device(vk, *pDevice, dispatch);
-        if (m_vkEmulation->debugUtilsEnabled()) {
+        if (m_emu->debugUtilsAvailableAndRequested) {
             deviceInfo.debugUtilsHelper = DebugUtilsHelper::withUtilsEnabled(*pDevice, dispatch);
         }
 
@@ -2014,11 +2110,6 @@ class VkDecoderGlobalState::Impl {
         }
 
         deviceInfo.boxed = boxedDevice;
-
-        DeviceLostHelper::DeviceWithQueues deviceWithQueues = {
-            .device = *pDevice,
-            .deviceDispatch = dispatch,
-        };
 
         if (mSnapshotState == SnapshotState::Loading) {
             if (!mSnapshotLoadVkDeviceToVirtioCpuContextId) {
@@ -2052,8 +2143,7 @@ class VkDecoderGlobalState::Impl {
         for (auto it : queueFamilyIndexCounts) {
             auto index = it.first;
             auto count = it.second;
-            auto addVirtualQueue =
-                (count == 2) && physicalDeviceInfo.queuePropertiesHelper->hasVirtualGraphicsQueue();
+            auto addVirtualQueue = (count == 2) && physicalDeviceInfo.hasVirtualGraphicsQueues;
             auto& queues = deviceInfo.queues[index];
             for (uint32_t i = 0; i < count; ++i) {
                 VkQueue physicalQueue;
@@ -2062,7 +2152,7 @@ class VkDecoderGlobalState::Impl {
                     INFO("%s: get device queue (begin)", __func__);
                 }
 
-                assert(i == 0 || !addVirtualQueue);
+                assert(i == 0 || !physicalDeviceInfo.hasVirtualGraphicsQueues);
                 vk->vkGetDeviceQueue(*pDevice, index, i, &physicalQueue);
 
                 if (mLogging) {
@@ -2080,11 +2170,6 @@ class VkDecoderGlobalState::Impl {
                 physicalQueueInfo.queueMutex = std::make_shared<std::mutex>();
                 queues.push_back(physicalQueue);
 
-                deviceWithQueues.queues.push_back(DeviceLostHelper::QueueWithMutex{
-                    .queue = physicalQueue,
-                    .queueMutex = physicalQueueInfo.queueMutex,
-                });
-
                 if (addVirtualQueue) {
                     VERBOSE("Creating virtual device queue for physical VkQueue %p", physicalQueue);
                     const uint64_t physicalQueue64 = reinterpret_cast<uint64_t>(physicalQueue);
@@ -2094,11 +2179,10 @@ class VkDecoderGlobalState::Impl {
                         // values generated are not 2-byte aligned. This is very unusual, but the
                         // spec is not enforcing handle values to be aligned and the driver is free
                         // to use a similar logic to use the last bit for other purposes.
-                        // In this case, we ask users to disable the virtual queue support as
-                        // handling the error dynamically is not feasible.
-                        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-                            << "Cannot use `VulkanVirtualQueue` feature: Unexpected physical queue "
-                               "handle value.";
+                        // In this case, we disable the virtual queue support and unboxing will not
+                        // remove the last bit coming from the actual driver.
+                        ERR("Cannot create virtual queue for handle %p", physicalQueue);
+                        mEnableVirtualVkQueue = false;
                     } else {
                         uint64_t virtualQueue64 = (physicalQueue64 | QueueInfo::kVirtualQueueBit);
                         VkQueue virtualQueue = reinterpret_cast<VkQueue>(virtualQueue64);
@@ -2124,8 +2208,6 @@ class VkDecoderGlobalState::Impl {
                                                               extraHandles.size());
         }
 
-        m_vkEmulation->getDeviceLostHelper().onDeviceCreated(std::move(deviceWithQueues));
-
         // Box the device.
         *pDevice = (VkDevice)deviceInfo.boxed;
 
@@ -2141,7 +2223,7 @@ class VkDecoderGlobalState::Impl {
                              VkQueue* pQueue) {
         auto device = unbox_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         *pQueue = VK_NULL_HANDLE;
 
@@ -2185,8 +2267,6 @@ class VkDecoderGlobalState::Impl {
                                         std::unordered_map<VkFence, FenceInfo>& fenceInfos,
                                         std::unordered_map<VkQueue, QueueInfo>& queueInfos,
                                         const VkAllocationCallbacks* pAllocator) {
-        m_vkEmulation->getDeviceLostHelper().onDeviceDestroyed(device);
-
         deviceInfo.decompPipelines->clear();
 
         auto eraseIt = queueInfos.begin();
@@ -2223,19 +2303,14 @@ class VkDecoderGlobalState::Impl {
             deviceDispatch->vkDestroyFence(device, fence, pAllocator);
             fenceInfos.erase(fence);
         }
-        deviceInfo.externalFencePool.reset();
 
         // Run the underlying API call.
-        {
-            AutoLock lock(*graphicsDriverLock());
-            m_vk->vkDestroyDevice(device, pAllocator);
-        }
+        m_vk->vkDestroyDevice(device, pAllocator);
 
-        INFO("Destroyed VkDevice:%p", device);
         delete_VkDevice(deviceInfo.boxed);
     }
 
-    void destroyDeviceLocked(VkDevice device, const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+    void destroyDeviceLocked(VkDevice device, const VkAllocationCallbacks* pAllocator) {
         auto deviceInfoIt = mDeviceInfo.find(device);
         if (deviceInfoIt == mDeviceInfo.end()) return;
 
@@ -2252,9 +2327,9 @@ class VkDecoderGlobalState::Impl {
                             VkDevice boxed_device, const VkAllocationCallbacks* pAllocator) {
         auto device = unbox_VkDevice(boxed_device);
 
-        processDelayedRemovesForDevice(device);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        sBoxedHandleManager.processDelayedRemovesGlobalStateLocked(device);
 
         destroyDeviceLocked(device, pAllocator);
     }
@@ -2285,7 +2360,7 @@ class VkDecoderGlobalState::Impl {
 
         VkExternalMemoryBufferCreateInfo externalCI = {
             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled) {
+        if (m_emu->features.VulkanAllocateHostMemory.enabled) {
             localCreateInfo = *pCreateInfo;
             // Hint that we 'may' use host allocation for this buffer. This will only be used for
             // host visible memory.
@@ -2301,7 +2376,7 @@ class VkDecoderGlobalState::Impl {
         VkResult result = vk->vkCreateBuffer(device, pCreateInfo, pAllocator, pBuffer);
 
         if (result == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             VALIDATE_NEW_HANDLE_INFO_ENTRY(mBufferInfo, *pBuffer);
             auto& bufInfo = mBufferInfo[*pBuffer];
             bufInfo.device = device;
@@ -2320,7 +2395,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyBufferLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkBuffer buffer,
-                             const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                             const VkAllocationCallbacks* pAllocator) {
         auto bufferInfoIt = mBufferInfo.find(buffer);
         if (bufferInfoIt == mBufferInfo.end()) return;
         auto& bufferInfo = bufferInfoIt->second;
@@ -2336,17 +2411,14 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyBufferLocked(device, deviceDispatch, buffer, pAllocator);
     }
 
-    VkResult setBufferMemoryBindInfoLocked(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
-                                       VkDeviceSize memoryOffset) REQUIRES(mMutex) {
+    void setBufferMemoryBindInfoLocked(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+                                       VkDeviceSize memoryOffset) {
         auto* bufferInfo = android::base::find(mBufferInfo, buffer);
-        if (!bufferInfo) {
-            WARN("%s: failed to find buffer info!", __func__);
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-        }
+        if (!bufferInfo) return;
         bufferInfo->memory = memory;
         bufferInfo->memoryOffset = memoryOffset;
 
@@ -2358,7 +2430,6 @@ class VkDecoderGlobalState::Impl {
                                                            *memoryInfo->boundBuffer);
             }
         }
-        return VK_SUCCESS;
     }
 
     VkResult on_vkBindBufferMemory(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -2369,12 +2440,12 @@ class VkDecoderGlobalState::Impl {
 
         VALIDATE_REQUIRED_HANDLE(memory);
         VkResult result = vk->vkBindBufferMemory(device, buffer, memory, memoryOffset);
-        if (result != VK_SUCCESS) {
-            return result;
-        }
 
-        std::lock_guard<std::mutex> lock(mMutex);
-        return setBufferMemoryBindInfoLocked(device, buffer, memory, memoryOffset);
+        if (result == VK_SUCCESS) {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            setBufferMemoryBindInfoLocked(device, buffer, memory, memoryOffset);
+        }
+        return result;
     }
 
     VkResult on_vkBindBufferMemory2(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -2387,20 +2458,16 @@ class VkDecoderGlobalState::Impl {
             VALIDATE_REQUIRED_HANDLE(pBindInfos[i].memory);
         }
         VkResult result = vk->vkBindBufferMemory2(device, bindInfoCount, pBindInfos);
-        if (result != VK_SUCCESS) {
-            return result;
-        }
 
-        std::lock_guard<std::mutex> lock(mMutex);
-        for (uint32_t i = 0; i < bindInfoCount; ++i) {
-            result = setBufferMemoryBindInfoLocked(device, pBindInfos[i].buffer, pBindInfos[i].memory,
-                                            pBindInfos[i].memoryOffset);
-            if (result != VK_SUCCESS) {
-                return result;
+        if (result == VK_SUCCESS) {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            for (uint32_t i = 0; i < bindInfoCount; ++i) {
+                setBufferMemoryBindInfoLocked(device, pBindInfos[i].buffer, pBindInfos[i].memory,
+                                              pBindInfos[i].memoryOffset);
             }
         }
 
-        return VK_SUCCESS;
+        return result;
     }
 
     VkResult on_vkBindBufferMemory2KHR(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -2415,7 +2482,7 @@ class VkDecoderGlobalState::Impl {
         VkResult result = vk->vkBindBufferMemory2KHR(device, bindInfoCount, pBindInfos);
 
         if (result == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             for (uint32_t i = 0; i < bindInfoCount; ++i) {
                 setBufferMemoryBindInfoLocked(device, pBindInfos[i].buffer, pBindInfos[i].memory,
                                               pBindInfos[i].memoryOffset);
@@ -2446,7 +2513,7 @@ class VkDecoderGlobalState::Impl {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         if (!deviceInfo) {
@@ -2489,14 +2556,12 @@ class VkDecoderGlobalState::Impl {
             const VkPhysicalDeviceMemoryProperties& memoryProperties =
                 physicalDeviceInfo->memoryPropertiesHelper->getHostMemoryProperties();
 
-            anbInfo = AndroidNativeBufferInfo::create(
-                m_vkEmulation, vk, device, *pool, pCreateInfo, nativeBufferANDROID, pAllocator, &memoryProperties);
-            if (anbInfo == nullptr) {
-                createRes = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            }
-
+            anbInfo = std::make_unique<AndroidNativeBufferInfo>();
+            createRes =
+                prepareAndroidNativeBufferImage(vk, device, *pool, pCreateInfo, nativeBufferANDROID,
+                                                pAllocator, &memoryProperties, anbInfo.get());
             if (createRes == VK_SUCCESS) {
-                *pImage = anbInfo->getImage();
+                *pImage = anbInfo->image;
             }
         } else {
             createRes = vk->vkCreateImage(device, pCreateInfo, pAllocator, pImage);
@@ -2521,7 +2586,7 @@ class VkDecoderGlobalState::Impl {
         imageInfo.cmpInfo = std::move(cmpInfo);
         imageInfo.imageCreateInfoShallow = vk_make_orphan_copy(*pCreateInfo);
         imageInfo.layout = pCreateInfo->initialLayout;
-        imageInfo.anbInfo = std::move(anbInfo);
+        if (nativeBufferANDROID) imageInfo.anbInfo = std::move(anbInfo);
 
         if (boxImage) {
             *pImage = new_boxed_non_dispatchable_VkImage(*pImage);
@@ -2543,7 +2608,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyImageLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkImage image,
-                            const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                            const VkAllocationCallbacks* pAllocator) {
         auto imageInfoIt = mImageInfo.find(image);
         if (imageInfoIt == mImageInfo.end()) return;
         auto& imageInfo = imageInfoIt->second;
@@ -2559,7 +2624,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyImageLocked(device, deviceDispatch, image, pAllocator);
     }
 
@@ -2575,7 +2640,7 @@ class VkDecoderGlobalState::Impl {
 
         VkImageCreateInfo ici = {};
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
 
             auto* imageInfo = android::base::find(mImageInfo, original_underlying_image);
             if (!imageInfo) {
@@ -2603,7 +2668,7 @@ class VkDecoderGlobalState::Impl {
         on_vkDestroyImage(pool, snapshotInfo, boxed_device, original_underlying_image, nullptr);
 
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
 
             set_boxed_non_dispatchable_VkImage(original_boxed_image, underlying_replacement_image);
             const_cast<VkBindImageMemoryInfo*>(bimi)->image = underlying_replacement_image;
@@ -2615,7 +2680,7 @@ class VkDecoderGlobalState::Impl {
 
     VkResult performBindImageMemory(android::base::BumpPool* pool,
                                     VkSnapshotApiCallInfo* snapshotInfo, VkDevice boxed_device,
-                                    const VkBindImageMemoryInfo* bimi) EXCLUDES(mMutex) {
+                                    const VkBindImageMemoryInfo* bimi) {
         auto image = bimi->image;
         auto memory = bimi->memory;
         auto memoryOffset = bimi->memoryOffset;
@@ -2634,7 +2699,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2664,8 +2729,7 @@ class VkDecoderGlobalState::Impl {
 
     VkResult on_vkBindImageMemory(android::base::BumpPool* pool,
                                   VkSnapshotApiCallInfo* snapshotInfo, VkDevice boxed_device,
-                                  VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset)
-        EXCLUDES(mMutex) {
+                                  VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
         const VkBindImageMemoryInfo bimi = {
             .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
             .pNext = nullptr,
@@ -2678,9 +2742,9 @@ class VkDecoderGlobalState::Impl {
 
     VkResult on_vkBindImageMemory2(android::base::BumpPool* pool,
                                    VkSnapshotApiCallInfo* snapshotInfo, VkDevice boxed_device,
-                                   uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos)
-        EXCLUDES(mMutex) {
-#ifdef CONFIG_AEMU
+                                   uint32_t bindInfoCount,
+                                   const VkBindImageMemoryInfo* pBindInfos) {
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_SUPPORT
         if (bindInfoCount > 1 && snapshotsEnabled()) {
             if (mVerbosePrints) {
                 fprintf(stderr,
@@ -2693,29 +2757,24 @@ class VkDecoderGlobalState::Impl {
 
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
-
         bool needEmulation = false;
 
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
+        auto* deviceInfo = android::base::find(mDeviceInfo, device);
+        if (!deviceInfo) return VK_ERROR_UNKNOWN;
 
-            auto* deviceInfo = android::base::find(mDeviceInfo, device);
-            if (!deviceInfo) return VK_ERROR_UNKNOWN;
+        for (uint32_t i = 0; i < bindInfoCount; i++) {
+            auto* imageInfo = android::base::find(mImageInfo, pBindInfos[i].image);
+            if (!imageInfo) return VK_ERROR_UNKNOWN;
 
-            for (uint32_t i = 0; i < bindInfoCount; i++) {
-                auto* imageInfo = android::base::find(mImageInfo, pBindInfos[i].image);
-                if (!imageInfo) return VK_ERROR_UNKNOWN;
+            const auto* anb = vk_find_struct<VkNativeBufferANDROID>(&pBindInfos[i]);
+            if (anb != nullptr) {
+                needEmulation = true;
+                break;
+            }
 
-                const auto* anb = vk_find_struct<VkNativeBufferANDROID>(&pBindInfos[i]);
-                if (anb != nullptr) {
-                    needEmulation = true;
-                    break;
-                }
-
-                if (deviceInfo->needEmulatedDecompression(imageInfo->cmpInfo)) {
-                    needEmulation = true;
-                    break;
-                }
+            if (deviceInfo->needEmulatedDecompression(imageInfo->cmpInfo)) {
+                needEmulation = true;
+                break;
             }
         }
 
@@ -2734,25 +2793,16 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-
-            auto* deviceInfo = android::base::find(mDeviceInfo, device);
-            if (!deviceInfo) return VK_ERROR_UNKNOWN;
-
+        if (deviceInfo->debugUtilsHelper.isEnabled()) {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             for (uint32_t i = 0; i < bindInfoCount; i++) {
                 auto* memoryInfo = android::base::find(mMemoryInfo, pBindInfos[i].memory);
                 if (!memoryInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-                auto* imageInfo = android::base::find(mImageInfo, pBindInfos[i].image);
-                if (!imageInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-                imageInfo->boundColorBuffer = memoryInfo->boundColorBuffer;
-                if (memoryInfo->boundColorBuffer && deviceInfo->debugUtilsHelper.isEnabled()) {
+                if (memoryInfo->boundColorBuffer) {
                     deviceInfo->debugUtilsHelper.addDebugLabel(
                         pBindInfos[i].image, "ColorBuffer:%d", *memoryInfo->boundColorBuffer);
                 }
-                imageInfo->memory = pBindInfos[i].memory;
             }
         }
 
@@ -2768,7 +2818,7 @@ class VkDecoderGlobalState::Impl {
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         auto* imageInfo = android::base::find(mImageInfo, pCreateInfo->image);
         if (!deviceInfo || !imageInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2793,7 +2843,7 @@ class VkDecoderGlobalState::Impl {
             createInfo.subresourceRange.baseMipLevel = 0;
             pCreateInfo = &createInfo;
         }
-        if (imageInfo->anbInfo && imageInfo->anbInfo->isExternallyBacked()) {
+        if (imageInfo->anbInfo && imageInfo->anbInfo->externallyBacked) {
             createInfo = *pCreateInfo;
             pCreateInfo = &createInfo;
         }
@@ -2824,8 +2874,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyImageViewLocked(VkDevice device, VulkanDispatch* deviceDispatch,
-                                VkImageView imageView, const VkAllocationCallbacks* pAllocator)
-        REQUIRES(mMutex) {
+                                VkImageView imageView, const VkAllocationCallbacks* pAllocator) {
         auto imageViewInfoIt = mImageViewInfo.find(imageView);
         if (imageViewInfoIt == mImageViewInfo.end()) return;
         auto& imageViewInfo = imageViewInfoIt->second;
@@ -2842,7 +2891,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyImageViewLocked(device, deviceDispatch, imageView, pAllocator);
     }
 
@@ -2855,7 +2904,7 @@ class VkDecoderGlobalState::Impl {
         if (result != VK_SUCCESS) {
             return result;
         }
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mSamplerInfo, *pSampler);
         auto& samplerInfo = mSamplerInfo[*pSampler];
         samplerInfo.device = device;
@@ -2888,7 +2937,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroySamplerLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkSampler sampler,
-                              const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                              const VkAllocationCallbacks* pAllocator) {
         auto samplerInfoIt = mSamplerInfo.find(sampler);
         if (samplerInfoIt == mSamplerInfo.end()) return;
         auto& samplerInfo = samplerInfoIt->second;
@@ -2904,14 +2953,13 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroySamplerLocked(device, deviceDispatch, sampler, pAllocator);
     }
 
     VkResult exportSemaphore(
         VulkanDispatch* vk, VkDevice device, VkSemaphore semaphore, VK_EXT_SYNC_HANDLE* outHandle,
-        std::optional<VkExternalSemaphoreHandleTypeFlagBits> handleType = std::nullopt)
-        EXCLUDES(mMutex) {
+        std::optional<VkExternalSemaphoreHandleTypeFlagBits> handleType = std::nullopt) {
 #if defined(_WIN32)
         VkSemaphoreGetWin32HandleInfoKHR getWin32 = {
             VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR,
@@ -2935,14 +2983,11 @@ class VkDecoderGlobalState::Impl {
             handleTypeBits,
         };
 
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            if (!hasDeviceExtension(device, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
-                // Note: VK_KHR_external_semaphore_fd might be advertised in the guest,
-                // because SYNC_FD handling is performed guest-side only. But still need
-                // need to error out here when handling a non-sync, opaque FD.
-                return VK_ERROR_OUT_OF_HOST_MEMORY;
-            }
+        if (!hasDeviceExtension(device, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
+            // Note: VK_KHR_external_semaphore_fd might be advertised in the guest,
+            // because SYNC_FD handling is performed guest-side only. But still need
+            // need to error out here when handling a non-sync, opaque FD.
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
 
         return vk->vkGetSemaphoreFdKHR(device, &getFd, outHandle);
@@ -2988,12 +3033,12 @@ class VkDecoderGlobalState::Impl {
          *  We just don't support this here since neither Android or Zink use this feature
          *  with timeline semaphores yet.
          */
-        if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled && !timelineSemaphore) {
+        if (m_emu->features.VulkanExternalSync.enabled && !timelineSemaphore) {
             localExportSemaphoreCi.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
             localExportSemaphoreCi.pNext = nullptr;
 
             {
-                std::lock_guard<std::mutex> lock(mMutex);
+                std::lock_guard<std::recursive_mutex> lock(mLock);
                 auto* deviceInfo = android::base::find(mDeviceInfo, device);
 
                 if (!deviceInfo) {
@@ -3022,7 +3067,7 @@ class VkDecoderGlobalState::Impl {
 
         if (res != VK_SUCCESS) return res;
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mSemaphoreInfo, *pSemaphore);
         auto& semaphoreInfo = mSemaphoreInfo[*pSemaphore];
@@ -3036,17 +3081,20 @@ class VkDecoderGlobalState::Impl {
     VkResult on_vkCreateFence(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
                               VkDevice boxed_device, const VkFenceCreateInfo* pCreateInfo,
                               const VkAllocationCallbacks* pAllocator, VkFence* pFence) {
+        VkFenceCreateInfo localCreateInfo;
+        if (mSnapshotState == SnapshotState::Loading) {
+            // On snapshot load we create all fences as signaled then reset those that are not.
+            localCreateInfo = *pCreateInfo;
+            pCreateInfo = &localCreateInfo;
+            localCreateInfo.flags |= VK_FENCE_CREATE_SIGNALED_BIT;
+        }
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        VkFenceCreateInfo localCreateInfo = *pCreateInfo;
-        if (mSnapshotState == SnapshotState::Loading) {
-            // On snapshot load we create all fences as signaled then reset those that are not.
-            localCreateInfo.flags |= VK_FENCE_CREATE_SIGNALED_BIT;
-        }
+        VkFenceCreateInfo& createInfo = const_cast<VkFenceCreateInfo&>(*pCreateInfo);
 
         const VkExportFenceCreateInfo* exportFenceInfoPtr =
-            vk_find_struct<VkExportFenceCreateInfo>(&localCreateInfo);
+            vk_find_struct<VkExportFenceCreateInfo>(pCreateInfo);
         bool exportSyncFd = exportFenceInfoPtr && (exportFenceInfoPtr->handleTypes &
                                                    VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT);
         bool fenceReused = false;
@@ -3057,28 +3105,28 @@ class VkDecoderGlobalState::Impl {
             // Remove VkExportFenceCreateInfo, since host doesn't need to create
             // an exportable fence in this case
             ExternalFencePool<VulkanDispatch>* externalFencePool = nullptr;
-            vk_struct_chain_remove(exportFenceInfoPtr, &localCreateInfo);
+            vk_struct_chain_remove(exportFenceInfoPtr, &createInfo);
             {
-                std::lock_guard<std::mutex> lock(mMutex);
+                std::lock_guard<std::recursive_mutex> lock(mLock);
                 auto* deviceInfo = android::base::find(mDeviceInfo, device);
                 if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 externalFencePool = deviceInfo->externalFencePool.get();
             }
-            *pFence = externalFencePool->pop(&localCreateInfo);
+            *pFence = externalFencePool->pop(pCreateInfo);
             if (*pFence != VK_NULL_HANDLE) {
                 fenceReused = true;
             }
         }
 
         if (*pFence == VK_NULL_HANDLE) {
-            VkResult res = vk->vkCreateFence(device, &localCreateInfo, pAllocator, pFence);
+            VkResult res = vk->vkCreateFence(device, &createInfo, pAllocator, pFence);
             if (res != VK_SUCCESS) {
                 return res;
             }
         }
 
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
 
             // Create FenceInfo for *pFence.
             if (!fenceReused) {
@@ -3091,41 +3139,10 @@ class VkDecoderGlobalState::Impl {
             *pFence = new_boxed_non_dispatchable_VkFence(*pFence);
             fenceInfo.boxed = *pFence;
             fenceInfo.external = exportSyncFd;
-
-            if (localCreateInfo.flags & VK_FENCE_CREATE_SIGNALED_BIT) {
-                fenceInfo.state = FenceInfo::State::kWaitable;
-            } else {
-                fenceInfo.state = FenceInfo::State::kNotWaitable;
-            }
+            fenceInfo.state = FenceInfo::State::kNotWaitable;
         }
 
         return VK_SUCCESS;
-    }
-
-    VkResult on_vkGetFenceStatus(android::base::BumpPool*, VkSnapshotApiCallInfo*,
-                                 VkDevice boxed_device, VkFence fence) {
-        auto device = unbox_VkDevice(boxed_device);
-        auto vk = dispatch_VkDevice(boxed_device);
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            auto* fenceInfo = android::base::find(mFenceInfo, fence);
-            if (!fenceInfo) {
-                ERR("%s: Invalid fence %p", fence);
-                return VK_SUCCESS;
-            }
-        }
-
-        return vk->vkGetFenceStatus(device, fence);
-    }
-
-    VkResult on_vkWaitForFences(android::base::BumpPool*, VkSnapshotApiCallInfo*,
-                                VkDevice boxed_device, uint32_t fenceCount, const VkFence* pFences,
-                                VkBool32 waitAll, uint64_t timeout) {
-        auto device = unbox_VkDevice(boxed_device);
-        auto vk = dispatch_VkDevice(boxed_device);
-
-        // TODO(b/397501277): wait state checks cause test failures on old API levels
-        return waitForFences(device, vk, fenceCount, pFences, waitAll, timeout, false);
     }
 
     VkResult on_vkResetFences(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -3137,7 +3154,7 @@ class VkDecoderGlobalState::Impl {
         std::vector<VkFence> externalFences;
 
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             for (uint32_t i = 0; i < fenceCount; i++) {
                 if (pFences[i] == VK_NULL_HANDLE) continue;
 
@@ -3163,13 +3180,7 @@ class VkDecoderGlobalState::Impl {
         // For external fences, we unilaterally put them in the pool to ensure they finish
         // TODO: should store creation info / pNext chain per fence and re-apply?
         VkFenceCreateInfo createInfo{
-            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            .pNext = 0,
-            .flags = 0,
-        };
-
-        std::lock_guard<std::mutex> lock(mMutex);
-
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .pNext = 0, .flags = 0};
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         for (auto fence : externalFences) {
@@ -3180,6 +3191,7 @@ class VkDecoderGlobalState::Impl {
             deviceInfo->externalFencePool->add(fence);
 
             {
+                std::lock_guard<std::recursive_mutex> lock(mLock);
                 auto boxed_fence = unboxed_to_boxed_non_dispatchable_VkFence(fence);
                 set_boxed_non_dispatchable_VkFence(boxed_fence, replacement);
 
@@ -3204,18 +3216,16 @@ class VkDecoderGlobalState::Impl {
         auto vk = dispatch_VkDevice(boxed_device);
 
 #ifdef _WIN32
-        VK_EXT_SYNC_HANDLE handle = VK_EXT_SYNC_HANDLE_INVALID;
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
-            auto* infoPtr = android::base::find(
-                mSemaphoreInfo, mExternalSemaphoresById[pImportSemaphoreFdInfo->fd]);
-            if (!infoPtr) {
-                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-            }
+        auto* infoPtr = android::base::find(mSemaphoreInfo,
+                                            mExternalSemaphoresById[pImportSemaphoreFdInfo->fd]);
 
-            handle = dupExternalSync(infoPtr->externalHandle);
+        if (!infoPtr) {
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
+
+        VK_EXT_SYNC_HANDLE handle = dupExternalSync(infoPtr->externalHandle);
 
         VkImportSemaphoreWin32HandleInfoKHR win32ImportInfo = {
             VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR,
@@ -3229,15 +3239,11 @@ class VkDecoderGlobalState::Impl {
 
         return vk->vkImportSemaphoreWin32HandleKHR(device, &win32ImportInfo);
 #else
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-
-            if (!hasDeviceExtension(device, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
-                // Note: VK_KHR_external_semaphore_fd might be advertised in the guest,
-                // because SYNC_FD handling is performed guest-side only. But still need
-                // need to error out here when handling a non-sync, opaque FD.
-                return VK_ERROR_OUT_OF_HOST_MEMORY;
-            }
+        if (!hasDeviceExtension(device, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
+            // Note: VK_KHR_external_semaphore_fd might be advertised in the guest,
+            // because SYNC_FD handling is performed guest-side only. But still need
+            // need to error out here when handling a non-sync, opaque FD.
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
 
         VkImportSemaphoreFdInfoKHR importInfo = *pImportSemaphoreFdInfo;
@@ -3258,7 +3264,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         mSemaphoreInfo[pGetFdInfo->semaphore].externalHandle = handle;
 #ifdef _WIN32
         int nextId = genSemaphoreId();
@@ -3274,7 +3280,7 @@ class VkDecoderGlobalState::Impl {
     VkResult on_vkGetSemaphoreGOOGLE(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
                                      VkDevice boxed_device, VkSemaphore semaphore,
                                      uint64_t syncId) {
-        if (!m_vkEmulation->getFeatures().VulkanExternalSync.enabled) {
+        if (!m_emu->features.VulkanExternalSync.enabled) {
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
 
@@ -3285,7 +3291,7 @@ class VkDecoderGlobalState::Impl {
         VkExternalSemaphoreHandleTypeFlagBits flagBits =
             static_cast<VkExternalSemaphoreHandleTypeFlagBits>(0);
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             auto* deviceInfo = android::base::find(mDeviceInfo, device);
 
             if (!deviceInfo) {
@@ -3325,8 +3331,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroySemaphoreWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
-                                           VkSemaphore semaphore, DeviceInfo& deviceInfo,
-                                           SemaphoreInfo& semaphoreInfo,
+                                           VkSemaphore semaphore, SemaphoreInfo& semaphoreInfo,
                                            const VkAllocationCallbacks* pAllocator) {
 #ifndef _WIN32
         if (semaphoreInfo.externalHandle != VK_EXT_SYNC_HANDLE_INVALID) {
@@ -3335,26 +3340,25 @@ class VkDecoderGlobalState::Impl {
 #endif
 
         if (semaphoreInfo.latestUse && !IsDone(*semaphoreInfo.latestUse)) {
-            deviceInfo.deviceOpTracker->AddPendingGarbage(*semaphoreInfo.latestUse, semaphore);
-            deviceInfo.deviceOpTracker->PollAndProcessGarbage();
+            auto deviceInfoIt = mDeviceInfo.find(device);
+            if (deviceInfoIt != mDeviceInfo.end()) {
+                auto& deviceInfo = deviceInfoIt->second;
+                deviceInfo.deviceOpTracker->AddPendingGarbage(*semaphoreInfo.latestUse, semaphore);
+                deviceInfo.deviceOpTracker->PollAndProcessGarbage();
+            }
         } else {
             deviceDispatch->vkDestroySemaphore(device, semaphore, pAllocator);
         }
     }
 
     void destroySemaphoreLocked(VkDevice device, VulkanDispatch* deviceDispatch,
-                                VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator)
-        REQUIRES(mMutex) {
-        auto deviceInfoIt = mDeviceInfo.find(device);
-        if (deviceInfoIt == mDeviceInfo.end()) return;
-        auto& deviceInfo = deviceInfoIt->second;
-
+                                VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator) {
         auto semaphoreInfoIt = mSemaphoreInfo.find(semaphore);
         if (semaphoreInfoIt == mSemaphoreInfo.end()) return;
         auto& semaphoreInfo = semaphoreInfoIt->second;
 
-        destroySemaphoreWithExclusiveInfo(device, deviceDispatch, semaphore, deviceInfo,
-                                          semaphoreInfo, pAllocator);
+        destroySemaphoreWithExclusiveInfo(device, deviceDispatch, semaphore, semaphoreInfo,
+                                          pAllocator);
 
         mSemaphoreInfo.erase(semaphoreInfoIt);
     }
@@ -3365,25 +3369,8 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroySemaphoreLocked(device, deviceDispatch, semaphore, pAllocator);
-    }
-
-    VkResult on_vkWaitSemaphores(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
-                             VkDevice boxed_device, const VkSemaphoreWaitInfo* pWaitInfo,
-                             uint64_t timeout) {
-        auto device = unbox_VkDevice(boxed_device);
-        auto deviceDispatch = dispatch_VkDevice(boxed_device);
-
-        return deviceDispatch->vkWaitSemaphores(device, pWaitInfo, timeout);
-    }
-
-    VkResult on_vkSignalSemaphore(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
-                                  VkDevice boxed_device, const VkSemaphoreSignalInfo* pSignalInfo) {
-        auto device = unbox_VkDevice(boxed_device);
-        auto deviceDispatch = dispatch_VkDevice(boxed_device);
-
-        return deviceDispatch->vkSignalSemaphore(device, pSignalInfo);
     }
 
     enum class DestroyFenceStatus { kDestroyed, kRecycled };
@@ -3417,7 +3404,7 @@ class VkDecoderGlobalState::Impl {
 
     void destroyFenceLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkFence fence,
                             const VkAllocationCallbacks* pAllocator,
-                            bool allowExternalFenceRecycling) REQUIRES(mMutex) {
+                            bool allowExternalFenceRecycling) {
         auto fenceInfoIt = mFenceInfo.find(fence);
         if (fenceInfoIt == mFenceInfo.end()) {
             ERR("Failed to find fence info for VkFence:%p. Leaking fence!", fence);
@@ -3449,7 +3436,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyFenceLocked(device, deviceDispatch, fence, pAllocator, true);
     }
 
@@ -3464,7 +3451,7 @@ class VkDecoderGlobalState::Impl {
         auto res = vk->vkCreateDescriptorSetLayout(device, pCreateInfo, pAllocator, pSetLayout);
 
         if (res == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             VALIDATE_NEW_HANDLE_INFO_ENTRY(mDescriptorSetLayoutInfo, *pSetLayout);
             auto& info = mDescriptorSetLayoutInfo[*pSetLayout];
             info.device = device;
@@ -3488,8 +3475,7 @@ class VkDecoderGlobalState::Impl {
 
     void destroyDescriptorSetLayoutLocked(VkDevice device, VulkanDispatch* deviceDispatch,
                                           VkDescriptorSetLayout descriptorSetLayout,
-                                          const VkAllocationCallbacks* pAllocator)
-        REQUIRES(mMutex) {
+                                          const VkAllocationCallbacks* pAllocator) {
         auto descriptorSetLayoutInfoIt = mDescriptorSetLayoutInfo.find(descriptorSetLayout);
         if (descriptorSetLayoutInfoIt == mDescriptorSetLayoutInfo.end()) return;
         auto& descriptorSetLayoutInfo = descriptorSetLayoutInfoIt->second;
@@ -3507,7 +3493,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyDescriptorSetLayoutLocked(device, deviceDispatch, descriptorSetLayout, pAllocator);
     }
 
@@ -3522,7 +3508,7 @@ class VkDecoderGlobalState::Impl {
         auto res = vk->vkCreateDescriptorPool(device, pCreateInfo, pAllocator, pDescriptorPool);
 
         if (res == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             VALIDATE_NEW_HANDLE_INFO_ENTRY(mDescriptorPoolInfo, *pDescriptorPool);
             auto& info = mDescriptorPoolInfo[*pDescriptorPool];
             info.device = device;
@@ -3540,7 +3526,7 @@ class VkDecoderGlobalState::Impl {
                 info.pools.push_back(state);
             }
 
-            if (m_vkEmulation->getFeatures().VulkanBatchedDescriptorSetUpdate.enabled) {
+            if (m_emu->features.VulkanBatchedDescriptorSetUpdate.enabled) {
                 for (uint32_t i = 0; i < pCreateInfo->maxSets; ++i) {
                     info.poolIds.push_back(
                         (uint64_t)new_boxed_non_dispatchable_VkDescriptorSet(VK_NULL_HANDLE));
@@ -3562,13 +3548,13 @@ class VkDecoderGlobalState::Impl {
         for (auto it : descriptorPoolInfo.allocedSetsToBoxed) {
             auto unboxedSet = it.first;
             auto boxedSet = it.second;
-            descriptorSetInfos.erase(unboxedSet);
-            if (!m_vkEmulation->getFeatures().VulkanBatchedDescriptorSetUpdate.enabled) {
+            mDescriptorSetInfo.erase(unboxedSet);
+            if (!m_emu->features.VulkanBatchedDescriptorSetUpdate.enabled) {
                 delete_VkDescriptorSet(boxedSet);
             }
         }
 
-        if (m_vkEmulation->getFeatures().VulkanBatchedDescriptorSetUpdate.enabled) {
+        if (m_emu->features.VulkanBatchedDescriptorSetUpdate.enabled) {
             if (isDestroy) {
                 for (auto poolId : descriptorPoolInfo.poolIds) {
                     delete_VkDescriptorSet((VkDescriptorSet)poolId);
@@ -3603,7 +3589,7 @@ class VkDecoderGlobalState::Impl {
 
     void destroyDescriptorPoolLocked(VkDevice device, VulkanDispatch* deviceDispatch,
                                      VkDescriptorPool descriptorPool,
-                                     const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                                     const VkAllocationCallbacks* pAllocator) {
         auto descriptorPoolInfoIt = mDescriptorPoolInfo.find(descriptorPool);
         if (descriptorPoolInfoIt == mDescriptorPoolInfo.end()) return;
         auto& descriptorPoolInfo = descriptorPoolInfoIt->second;
@@ -3620,11 +3606,11 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyDescriptorPoolLocked(device, deviceDispatch, descriptorPool, pAllocator);
     }
 
-    void resetDescriptorPoolInfoLocked(VkDescriptorPool descriptorPool) REQUIRES(mMutex) {
+    void resetDescriptorPoolInfoLocked(VkDescriptorPool descriptorPool) {
         auto descriptorPoolInfoIt = mDescriptorPoolInfo.find(descriptorPool);
         if (descriptorPoolInfoIt == mDescriptorPoolInfo.end()) return;
         auto& descriptorPoolInfo = descriptorPoolInfoIt->second;
@@ -3642,15 +3628,14 @@ class VkDecoderGlobalState::Impl {
         auto result = deviceDispatch->vkResetDescriptorPool(device, descriptorPool, flags);
         if (result != VK_SUCCESS) return result;
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         resetDescriptorPoolInfoLocked(descriptorPool);
 
         return VK_SUCCESS;
     }
 
-    void initDescriptorSetInfoLocked(VkDevice device, VkDescriptorPool pool,
-                                     VkDescriptorSetLayout setLayout, uint64_t boxedDescriptorSet,
-                                     VkDescriptorSet descriptorSet) REQUIRES(mMutex) {
+    void initDescriptorSetInfoLocked(VkDescriptorPool pool, VkDescriptorSetLayout setLayout,
+                                     uint64_t boxedDescriptorSet, VkDescriptorSet descriptorSet) {
         auto* poolInfo = android::base::find(mDescriptorPoolInfo, pool);
         if (!poolInfo) {
             GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "Cannot find poolInfo";
@@ -3664,14 +3649,13 @@ class VkDecoderGlobalState::Impl {
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mDescriptorSetInfo, descriptorSet);
         auto& setInfo = mDescriptorSetInfo[descriptorSet];
 
-        setInfo.device = device;
         setInfo.pool = pool;
         setInfo.unboxedLayout = setLayout;
         setInfo.bindings = setLayoutInfo->bindings;
         for (size_t i = 0; i < setInfo.bindings.size(); i++) {
             VkDescriptorSetLayoutBinding dslBinding = setInfo.bindings[i];
             int bindingIdx = dslBinding.binding;
-            if ((int)setInfo.allWrites.size() <= bindingIdx) {
+            if (setInfo.allWrites.size() <= bindingIdx) {
                 setInfo.allWrites.resize(bindingIdx + 1);
             }
             setInfo.allWrites[bindingIdx].resize(dslBinding.descriptorCount);
@@ -3692,7 +3676,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto allocValidationRes = validateDescriptorSetAllocLocked(pAllocateInfo);
         if (allocValidationRes != VK_SUCCESS) return allocValidationRes;
@@ -3707,7 +3691,7 @@ class VkDecoderGlobalState::Impl {
             for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; ++i) {
                 auto unboxed = pDescriptorSets[i];
                 pDescriptorSets[i] = new_boxed_non_dispatchable_VkDescriptorSet(pDescriptorSets[i]);
-                initDescriptorSetInfoLocked(device, pAllocateInfo->descriptorPool,
+                initDescriptorSetInfoLocked(pAllocateInfo->descriptorPool,
                                             pAllocateInfo->pSetLayouts[i],
                                             (uint64_t)(pDescriptorSets[i]), unboxed);
             }
@@ -3727,7 +3711,7 @@ class VkDecoderGlobalState::Impl {
             vk->vkFreeDescriptorSets(device, descriptorPool, descriptorSetCount, pDescriptorSets);
 
         if (res == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
 
             for (uint32_t i = 0; i < descriptorSetCount; ++i) {
                 auto* setInfo = android::base::find(mDescriptorSetInfo, pDescriptorSets[i]);
@@ -3743,7 +3727,7 @@ class VkDecoderGlobalState::Impl {
 
                 auto handleInfo = sBoxedHandleManager.get((uint64_t)*descSetAllocedEntry);
                 if (handleInfo) {
-                    if (m_vkEmulation->getFeatures().VulkanBatchedDescriptorSetUpdate.enabled) {
+                    if (m_emu->features.VulkanBatchedDescriptorSetUpdate.enabled) {
                         handleInfo->underlying = reinterpret_cast<uint64_t>(VK_NULL_HANDLE);
                     } else {
                         delete_VkDescriptorSet(*descSetAllocedEntry);
@@ -3768,9 +3752,9 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
-        on_vkUpdateDescriptorSetsImpl(pool, snapshotInfo, vk, device, descriptorWriteCount, pDescriptorWrites,
-                                      descriptorCopyCount, pDescriptorCopies);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
+        on_vkUpdateDescriptorSetsImpl(pool, snapshotInfo, vk, device, descriptorWriteCount,
+                                      pDescriptorWrites, descriptorCopyCount, pDescriptorCopies);
     }
 
     void on_vkUpdateDescriptorSetsImpl(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -3778,7 +3762,7 @@ class VkDecoderGlobalState::Impl {
                                        uint32_t descriptorWriteCount,
                                        const VkWriteDescriptorSet* pDescriptorWrites,
                                        uint32_t descriptorCopyCount,
-                                       const VkCopyDescriptorSet* pDescriptorCopies) REQUIRES(mMutex) {
+                                       const VkCopyDescriptorSet* pDescriptorCopies) {
         for (uint32_t writeIdx = 0; writeIdx < descriptorWriteCount; writeIdx++) {
             const VkWriteDescriptorSet& descriptorWrite = pDescriptorWrites[writeIdx];
             auto ite = mDescriptorSetInfo.find(descriptorWrite.dstSet);
@@ -4020,7 +4004,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mShaderModuleInfo, *pShaderModule);
         auto& shaderModuleInfo = mShaderModuleInfo[*pShaderModule];
@@ -4039,7 +4023,7 @@ class VkDecoderGlobalState::Impl {
 
     void destroyShaderModuleLocked(VkDevice device, VulkanDispatch* deviceDispatch,
                                    VkShaderModule shaderModule,
-                                   const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                                   const VkAllocationCallbacks* pAllocator) {
         auto shaderModuleInfoIt = mShaderModuleInfo.find(shaderModule);
         if (shaderModuleInfoIt == mShaderModuleInfo.end()) return;
         auto& shaderModuleInfo = shaderModuleInfoIt->second;
@@ -4056,7 +4040,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyShaderModuleLocked(device, deviceDispatch, shaderModule, pAllocator);
     }
 
@@ -4074,7 +4058,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mPipelineCacheInfo, *pPipelineCache);
         auto& pipelineCacheInfo = mPipelineCacheInfo[*pPipelineCache];
@@ -4094,7 +4078,7 @@ class VkDecoderGlobalState::Impl {
 
     void destroyPipelineCacheLocked(VkDevice device, VulkanDispatch* deviceDispatch,
                                     VkPipelineCache pipelineCache,
-                                    const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                                    const VkAllocationCallbacks* pAllocator) {
         auto pipelineCacheInfoIt = mPipelineCacheInfo.find(pipelineCache);
         if (pipelineCacheInfoIt == mPipelineCacheInfo.end()) return;
         auto& pipelineCacheInfo = pipelineCacheInfoIt->second;
@@ -4111,65 +4095,8 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyPipelineCacheLocked(device, deviceDispatch, pipelineCache, pAllocator);
-    }
-
-    VkResult on_vkCreatePipelineLayout(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
-                                      VkDevice boxed_device,
-                                      const VkPipelineLayoutCreateInfo* pCreateInfo,
-                                      const VkAllocationCallbacks* pAllocator,
-                                      VkPipelineLayout* pPipelineLayout) {
-        auto device = unbox_VkDevice(boxed_device);
-        auto deviceDispatch = dispatch_VkDevice(boxed_device);
-
-        VkResult result =
-            deviceDispatch->vkCreatePipelineLayout(device, pCreateInfo, pAllocator, pPipelineLayout);
-        if (result != VK_SUCCESS) {
-            return result;
-        }
-
-        std::lock_guard<std::mutex> lock(mMutex);
-
-        VALIDATE_NEW_HANDLE_INFO_ENTRY(mPipelineLayoutInfo, *pPipelineLayout);
-        auto& pipelineLayoutInfo = mPipelineLayoutInfo[*pPipelineLayout];
-        pipelineLayoutInfo.device = device;
-
-        *pPipelineLayout = new_boxed_non_dispatchable_VkPipelineLayout(*pPipelineLayout);
-
-        return result;
-    }
-
-    void destroyPipelineLayoutWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
-                                                VkPipelineLayout pipelineLayout,
-                                                PipelineLayoutInfo& pipelineLayoutInfo,
-                                                const VkAllocationCallbacks* pAllocator) {
-        deviceDispatch->vkDestroyPipelineLayout(device, pipelineLayout, pAllocator);
-    }
-
-    void destroyPipelineLayoutLocked(VkDevice device, VulkanDispatch* deviceDispatch,
-                                     VkPipelineLayout pipelineLayout,
-                                     const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
-        auto pipelineLayoutInfoIt = mPipelineLayoutInfo.find(pipelineLayout);
-        if (pipelineLayoutInfoIt == mPipelineLayoutInfo.end()) return;
-        auto& pipelineLayoutInfo = pipelineLayoutInfoIt->second;
-
-        destroyPipelineLayoutWithExclusiveInfo(device, deviceDispatch, pipelineLayout,
-                                               pipelineLayoutInfo, pAllocator);
-
-        mPipelineLayoutInfo.erase(pipelineLayout);
-    }
-
-    // This call will be delayed as VulkanQueueSubmitWithCommands feature can change order
-    // of the commands and pipeline layouts need to stay valid during recording.
-    void on_vkDestroyPipelineLayout(android::base::BumpPool*, VkSnapshotApiCallInfo*,
-                                    VkDevice boxed_device, VkPipelineLayout pipelineLayout,
-                                    const VkAllocationCallbacks* pAllocator) {
-        auto device = unbox_VkDevice(boxed_device);
-        auto deviceDispatch = dispatch_VkDevice(boxed_device);
-
-        std::lock_guard<std::mutex> lock(mMutex);
-        destroyPipelineLayoutLocked(device, deviceDispatch, pipelineLayout, pAllocator);
     }
 
     VkResult on_vkCreateGraphicsPipelines(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -4187,7 +4114,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         for (uint32_t i = 0; i < createInfoCount; i++) {
             if (!pPipelines[i]) {
@@ -4218,7 +4145,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         for (uint32_t i = 0; i < createInfoCount; i++) {
             if (!pPipelines[i]) {
@@ -4241,7 +4168,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyPipelineLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkPipeline pipeline,
-                               const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                               const VkAllocationCallbacks* pAllocator) {
         auto pipelineInfoIt = mPipelineInfo.find(pipeline);
         if (pipelineInfoIt == mPipelineInfo.end()) return;
         auto& pipelineInfo = pipelineInfoIt->second;
@@ -4258,7 +4185,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyPipelineLocked(device, deviceDispatch, pipeline, pAllocator);
     }
 
@@ -4270,7 +4197,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* srcImg = android::base::find(mImageInfo, srcImage);
         auto* dstImg = android::base::find(mImageInfo, dstImage);
         if (!srcImg || !dstImg) return;
@@ -4309,7 +4236,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* imageInfo = android::base::find(mImageInfo, srcImage);
         auto* bufferInfo = android::base::find(mBufferInfo, dstBuffer);
         if (!imageInfo || !bufferInfo) return;
@@ -4335,7 +4262,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* srcImg = android::base::find(mImageInfo, pCopyImageInfo->srcImage);
         auto* dstImg = android::base::find(mImageInfo, pCopyImageInfo->dstImage);
         if (!srcImg || !dstImg) return;
@@ -4379,7 +4306,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* imageInfo = android::base::find(mImageInfo, pCopyImageToBufferInfo->srcImage);
         auto* bufferInfo = android::base::find(mBufferInfo, pCopyImageToBufferInfo->dstBuffer);
         if (!imageInfo || !bufferInfo) return;
@@ -4408,7 +4335,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* srcImg = android::base::find(mImageInfo, pCopyImageInfo->srcImage);
         auto* dstImg = android::base::find(mImageInfo, pCopyImageInfo->dstImage);
         if (!srcImg || !dstImg) return;
@@ -4452,7 +4379,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* imageInfo = android::base::find(mImageInfo, pCopyImageToBufferInfo->srcImage);
         auto* bufferInfo = android::base::find(mBufferInfo, pCopyImageToBufferInfo->dstBuffer);
         if (!imageInfo || !bufferInfo) return;
@@ -4481,7 +4408,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
         vk->vkGetImageMemoryRequirements(device, image, pMemoryRequirements);
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         updateImageMemorySizeLocked(device, image, pMemoryRequirements);
 
         auto* physicalDevice = android::base::find(mDeviceToPhysicalDevice, device);
@@ -4507,7 +4434,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* physicalDevice = android::base::find(mDeviceToPhysicalDevice, device);
         if (!physicalDevice) {
@@ -4550,7 +4477,7 @@ class VkDecoderGlobalState::Impl {
         auto vk = dispatch_VkDevice(boxed_device);
         vk->vkGetBufferMemoryRequirements(device, buffer, pMemoryRequirements);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* physicalDevice = android::base::find(mDeviceToPhysicalDevice, device);
         if (!physicalDevice) {
@@ -4575,7 +4502,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* physicalDevice = android::base::find(mDeviceToPhysicalDevice, device);
         if (!physicalDevice) {
@@ -4617,7 +4544,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* imageInfo = android::base::find(mImageInfo, dstImage);
         if (!imageInfo) return;
         auto* bufferInfo = android::base::find(mBufferInfo, srcBuffer);
@@ -4671,7 +4598,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* imageInfo = android::base::find(mImageInfo, pCopyBufferToImageInfo->dstImage);
         if (!imageInfo) return;
         auto* bufferInfo = android::base::find(mBufferInfo, pCopyBufferToImageInfo->srcBuffer);
@@ -4728,7 +4655,7 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* imageInfo = android::base::find(mImageInfo, pCopyBufferToImageInfo->dstImage);
         if (!imageInfo) return;
         auto* bufferInfo = android::base::find(mBufferInfo, pCopyBufferToImageInfo->srcBuffer);
@@ -4816,10 +4743,9 @@ class VkDecoderGlobalState::Impl {
     }
 
     template <typename VkImageMemoryBarrierType>
-    void processImageMemoryBarrierLocked(VkCommandBuffer commandBuffer,
-                                         uint32_t imageMemoryBarrierCount,
-                                         const VkImageMemoryBarrierType* pImageMemoryBarriers)
-        REQUIRES(mMutex) {
+    void processImageMemoryBarrier(VkCommandBuffer commandBuffer, uint32_t imageMemoryBarrierCount,
+                                   const VkImageMemoryBarrierType* pImageMemoryBarriers) {
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         CommandBufferInfo* cmdBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
         if (!cmdBufferInfo) return;
 
@@ -4842,6 +4768,9 @@ class VkDecoderGlobalState::Impl {
                 cmdBufferInfo->releasedColorBuffers.insert(cb);
             }
             cmdBufferInfo->cbLayouts[cb] = getIMBNewLayout(pImageMemoryBarriers[i]);
+            // Insert unconditionally to this list, regardless of whether or not
+            // there is a queue family ownership transfer
+            cmdBufferInfo->imageBarrierColorBuffers.insert(cb);
         }
     }
 
@@ -4872,15 +4801,14 @@ class VkDecoderGlobalState::Impl {
                                      pImageMemoryBarriers);
             return;
         }
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         CommandBufferInfo* cmdBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
         if (!cmdBufferInfo) return;
 
         DeviceInfo* deviceInfo = android::base::find(mDeviceInfo, cmdBufferInfo->device);
         if (!deviceInfo) return;
 
-        processImageMemoryBarrierLocked(commandBuffer, imageMemoryBarrierCount,
-                                        pImageMemoryBarriers);
+        processImageMemoryBarrier(commandBuffer, imageMemoryBarrierCount, pImageMemoryBarriers);
 
         if (!deviceInfo->emulateTextureEtc2 && !deviceInfo->emulateTextureAstc) {
             vk->vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
@@ -4950,15 +4878,15 @@ class VkDecoderGlobalState::Impl {
                 ((VkImageMemoryBarrier*)pDependencyInfo->pImageMemoryBarriers) + i);
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         CommandBufferInfo* cmdBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
         if (!cmdBufferInfo) return;
 
         DeviceInfo* deviceInfo = android::base::find(mDeviceInfo, cmdBufferInfo->device);
         if (!deviceInfo) return;
 
-        processImageMemoryBarrierLocked(commandBuffer, pDependencyInfo->imageMemoryBarrierCount,
-                                        pDependencyInfo->pImageMemoryBarriers);
+        processImageMemoryBarrier(commandBuffer, pDependencyInfo->imageMemoryBarrierCount,
+                                  pDependencyInfo->pImageMemoryBarriers);
 
         // TODO: If this is a decompressed image, handle decompression before calling
         // VkCmdvkCmdPipelineBarrier2 i.e. match on_vkCmdPipelineBarrier implementation
@@ -4966,10 +4894,10 @@ class VkDecoderGlobalState::Impl {
     }
 
     bool mapHostVisibleMemoryToGuestPhysicalAddressLocked(VulkanDispatch* vk, VkDevice device,
-                                                          VkDeviceMemory memory, uint64_t physAddr)
-        REQUIRES(mMutex) {
-        if (!m_vkEmulation->getFeatures().GlDirectMem.enabled &&
-            !m_vkEmulation->getFeatures().VirtioGpuNext.enabled) {
+                                                          VkDeviceMemory memory,
+                                                          uint64_t physAddr) {
+        if (!m_emu->features.GlDirectMem.enabled &&
+            !m_emu->features.VirtioGpuNext.enabled) {
             // INFO("%s: Tried to use direct mapping "
             // "while GlDirectMem is not enabled!");
         }
@@ -5000,19 +4928,35 @@ class VkDecoderGlobalState::Impl {
         void* hva = info->pageAlignedHva;
         size_t sizeToPage = info->sizeToPage;
 
+        AutoLock occupiedGpasLock(mOccupiedGpasLock);
+
+        auto* existingMemoryInfo = android::base::find(mOccupiedGpas, gpa);
+        if (existingMemoryInfo) {
+            INFO("%s: WARNING: already mapped gpa 0x%llx, replacing", __func__,
+                    (unsigned long long)gpa);
+
+            get_emugl_vm_operations().unmapUserBackedRam(existingMemoryInfo->gpa,
+                                                         existingMemoryInfo->sizeToPage);
+
+            mOccupiedGpas.erase(gpa);
+        }
+
         get_emugl_vm_operations().mapUserBackedRam(gpa, hva, sizeToPage);
 
         if (mVerbosePrints) {
-            INFO("VERBOSE:%s: registering gpa 0x%llx", __func__,
+            INFO("VERBOSE:%s: registering gpa 0x%llx to mOccupiedGpas", __func__,
                     (unsigned long long)gpa);
         }
 
+        mOccupiedGpas[gpa] = {
+            vk, device, memory, gpa, sizeToPage,
+        };
+
         if (!mUseOldMemoryCleanupPath) {
             get_emugl_address_space_device_control_ops().register_deallocation_callback(
-                (void*)(new uint64_t(sizeToPage)), gpa, [](void* thisPtr, uint64_t gpa) {
-                    uint64_t* sizePtr = (uint64_t*)thisPtr;
-                    get_emugl_vm_operations().unmapUserBackedRam(gpa, *sizePtr);
-                    delete sizePtr;
+                this, gpa, [](void* thisPtr, uint64_t gpa) {
+                    Impl* implPtr = (Impl*)thisPtr;
+                    implPtr->unmapMemoryAtGpaIfExists(gpa);
                 });
         }
 
@@ -5022,16 +4966,21 @@ class VkDecoderGlobalState::Impl {
     // Only call this from the address space device deallocation operation's
     // context, or it's possible that the guest/host view of which gpa's are
     // occupied goes out of sync.
-    void unmapMemoryAtGpa(uint64_t gpa, uint64_t size) {
-        // DO NOT place any additional locks in here, as it may cause a deadlock due to mismatched
-        // lock ordering, as VM operations will typically have its own mutex already.
+    void unmapMemoryAtGpaIfExists(uint64_t gpa) {
+        AutoLock lock(mOccupiedGpasLock);
+
         if (mVerbosePrints) {
             INFO("VERBOSE:%s: deallocation callback for gpa 0x%llx", __func__,
                     (unsigned long long)gpa);
         }
 
-        // Just blindly unmap here. Let the VM implementation deal with invalid addresses.
-        get_emugl_vm_operations().unmapUserBackedRam(gpa, size);
+        auto* existingMemoryInfo = android::base::find(mOccupiedGpas, gpa);
+        if (!existingMemoryInfo) return;
+
+        get_emugl_vm_operations().unmapUserBackedRam(existingMemoryInfo->gpa,
+                                                     existingMemoryInfo->sizeToPage);
+
+        mOccupiedGpas.erase(gpa);
     }
 
     VkResult on_vkAllocateMemory(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
@@ -5147,10 +5096,10 @@ class VkDecoderGlobalState::Impl {
         ManagedDescriptor managedHandle;
         if (importCbInfoPtr) {
             bool colorBufferMemoryUsesDedicatedAlloc = false;
-            if (!m_vkEmulation->getColorBufferAllocationInfo(
-                    importCbInfoPtr->colorBuffer, &localAllocInfo.allocationSize,
-                    &localAllocInfo.memoryTypeIndex, &colorBufferMemoryUsesDedicatedAlloc,
-                    &mappedPtr)) {
+            if (!getColorBufferAllocationInfo(importCbInfoPtr->colorBuffer,
+                                              &localAllocInfo.allocationSize,
+                                              &localAllocInfo.memoryTypeIndex,
+                                              &colorBufferMemoryUsesDedicatedAlloc, &mappedPtr)) {
                 if (mSnapshotState != SnapshotState::Loading) {
                     GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
                         << "Failed to get allocation info for ColorBuffer:"
@@ -5164,9 +5113,8 @@ class VkDecoderGlobalState::Impl {
             } else {
                 shouldUseDedicatedAllocInfo &= colorBufferMemoryUsesDedicatedAlloc;
 
-                if (!m_vkEmulation->getFeatures().GuestVulkanOnly.enabled) {
-                    m_vkEmulation->getCallbacks().invalidateColorBuffer(
-                        importCbInfoPtr->colorBuffer);
+                if (!m_emu->features.GuestVulkanOnly.enabled) {
+                    m_emu->callbacks.invalidateColorBuffer(importCbInfoPtr->colorBuffer);
                 }
 
                 bool opaqueFd = true;
@@ -5174,24 +5122,24 @@ class VkDecoderGlobalState::Impl {
 #if defined(__APPLE__)
                 // Use metal object extension on MoltenVK mode for color buffer import,
                 // non-moltenVK path on MacOS will use FD handles
-                if (m_vkEmulation->supportsMoltenVk()) {
+                if (m_emu->instanceSupportsMoltenVK) {
+
+                    extern VkImage getColorBufferVkImage(uint32_t colorBufferHandle);
                     if (dedicatedAllocInfoPtr == nullptr || localDedicatedAllocInfo.image == VK_NULL_HANDLE) {
                         // TODO(b/351765838): This should not happen, but somehow the guest
                         // is not providing us the necessary information for video rendering.
                         localDedicatedAllocInfo = {
-                            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-                            .pNext = nullptr,
-                            .image =
-                                m_vkEmulation->getColorBufferVkImage(importCbInfoPtr->colorBuffer),
-                            .buffer = VK_NULL_HANDLE,
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                        .pNext = nullptr,
+                        .image = getColorBufferVkImage(importCbInfoPtr->colorBuffer),
+                        .buffer = VK_NULL_HANDLE,
                         };
 
                         shouldUseDedicatedAllocInfo = true;
                     }
 
                     MTLResource_id cbExtMemoryHandle =
-                        m_vkEmulation->getColorBufferMetalMemoryHandle(
-                            importCbInfoPtr->colorBuffer);
+                        getColorBufferMetalMemoryHandle(importCbInfoPtr->colorBuffer);
 
                     if (cbExtMemoryHandle == nullptr) {
                         fprintf(stderr,
@@ -5208,9 +5156,9 @@ class VkDecoderGlobalState::Impl {
                 }
 #endif
 
-                if (opaqueFd && m_vkEmulation->supportsExternalMemoryImport()) {
+                if (opaqueFd && m_emu->deviceInfo.supportsExternalMemoryImport) {
                     auto dupHandleInfo =
-                        m_vkEmulation->dupColorBufferExtMemoryHandle(importCbInfoPtr->colorBuffer);
+                        dupColorBufferExtMemoryHandle(importCbInfoPtr->colorBuffer);
                     if (!dupHandleInfo) {
                         ERR("Failed to duplicate external memory handle/descriptor for ColorBuffer "
                             "object, with internal handle: %d",
@@ -5232,7 +5180,7 @@ class VkDecoderGlobalState::Impl {
                         managedHandle.get().value_or(static_cast<HANDLE>(NULL));
                     vk_append_struct(&structChainIter, &importWin32HandleInfo);
 #elif defined(__QNX__)
-                    if (STREAM_HANDLE_TYPE_PLATFORM_SCREEN_BUFFER_QNX ==
+                    if (STREAM_MEM_HANDLE_TYPE_SCREEN_BUFFER_QNX ==
                         dupHandleInfo->streamHandleType) {
                         importScreenBufferInfo.buffer = static_cast<screen_buffer_t>(
                             reinterpret_cast<void*>(dupHandleInfo->handle));
@@ -5252,7 +5200,7 @@ class VkDecoderGlobalState::Impl {
             }
         } else if (importBufferInfoPtr) {
             bool bufferMemoryUsesDedicatedAlloc = false;
-            if (!m_vkEmulation->getBufferAllocationInfo(
+            if (!getBufferAllocationInfo(
                     importBufferInfoPtr->buffer, &localAllocInfo.allocationSize,
                     &localAllocInfo.memoryTypeIndex, &bufferMemoryUsesDedicatedAlloc)) {
                 ERR("Failed to get Buffer:%d allocation info.", importBufferInfoPtr->buffer);
@@ -5263,9 +5211,9 @@ class VkDecoderGlobalState::Impl {
 
             bool opaqueFd = true;
 #ifdef __APPLE__
-            if (m_vkEmulation->supportsMoltenVk()) {
+            if (m_emu->instanceSupportsMoltenVK) {
                 MTLResource_id bufferMetalMemoryHandle =
-                    m_vkEmulation->getBufferMetalMemoryHandle(importBufferInfoPtr->buffer);
+                    getBufferMetalMemoryHandle(importBufferInfoPtr->buffer);
 
                 if (bufferMetalMemoryHandle == nullptr) {
                     fprintf(stderr,
@@ -5285,9 +5233,8 @@ class VkDecoderGlobalState::Impl {
             }
 #endif
 
-            if (opaqueFd && m_vkEmulation->supportsExternalMemoryImport()) {
-                auto dupHandleInfo =
-                    m_vkEmulation->dupBufferExtMemoryHandle(importBufferInfoPtr->buffer);
+            if (opaqueFd && m_emu->deviceInfo.supportsExternalMemoryImport) {
+                auto dupHandleInfo = dupBufferExtMemoryHandle(importBufferInfoPtr->buffer);
                 if (!dupHandleInfo) {
                     ERR("Failed to duplicate external memory handle/descriptor for Buffer object, "
                         "with internal handle: %d",
@@ -5310,7 +5257,7 @@ class VkDecoderGlobalState::Impl {
                     managedHandle.get().value_or(static_cast<HANDLE>(NULL));
                 vk_append_struct(&structChainIter, &importWin32HandleInfo);
 #elif defined(__QNX__)
-                if (STREAM_HANDLE_TYPE_PLATFORM_SCREEN_BUFFER_QNX == dupHandleInfo->streamHandleType) {
+                if (STREAM_MEM_HANDLE_TYPE_SCREEN_BUFFER_QNX == dupHandleInfo->streamHandleType) {
                     importScreenBufferInfo.buffer = static_cast<screen_buffer_t>(
                         reinterpret_cast<void*>(dupHandleInfo->handle));
                     vk_append_struct(&structChainIter, &importScreenBufferInfo);
@@ -5331,11 +5278,9 @@ class VkDecoderGlobalState::Impl {
         uint32_t virtioGpuContextId = 0;
         VkMemoryPropertyFlags memoryPropertyFlags;
 
-        bool deviceHasDmabufExt = false;
-
         // Map guest memory index to host memory index and lookup memory properties:
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
 
             auto* physicalDevice = android::base::find(mDeviceToPhysicalDevice, device);
             if (!physicalDevice) {
@@ -5348,9 +5293,6 @@ class VkDecoderGlobalState::Impl {
                 GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
                     << "No physical device info available for " << *physicalDevice;
             }
-
-            deviceHasDmabufExt =
-                hasDeviceExtension(device, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 
             const auto hostMemoryInfoOpt =
                 physicalDeviceInfo->memoryPropertiesHelper
@@ -5400,7 +5342,8 @@ class VkDecoderGlobalState::Impl {
             vk_append_struct(&structChainIter, &importWin32HandleInfo);
 #else
             importFdInfo.fd = rawDescriptor;
-            if (m_vkEmulation->supportsDmaBuf() && deviceHasDmabufExt) {
+            if (m_emu->deviceInfo.supportsDmaBuf &&
+                hasDeviceExtension(device, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
                 importFdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
             }
             vk_append_struct(&structChainIter, &importFdInfo);
@@ -5417,7 +5360,7 @@ class VkDecoderGlobalState::Impl {
         std::shared_ptr<PrivateMemory> privateMemory = {};
 
         if (isExport && hostVisible) {
-            if (m_vkEmulation->getFeatures().SystemBlob.enabled) {
+            if (m_emu->features.SystemBlob.enabled) {
                 // Ensure size is page-aligned.
                 VkDeviceSize alignedSize = __ALIGN(localAllocInfo.allocationSize, kPageSizeforBlob);
                 if (alignedSize != localAllocInfo.allocationSize) {
@@ -5450,14 +5393,15 @@ class VkDecoderGlobalState::Impl {
                     .pHostPointer = mappedPtr,
                 };
                 vk_append_struct(&structChainIter, &*importHostInfo);
-            } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled) {
+            } else if (m_emu->features.ExternalBlob.enabled) {
                 VkExternalMemoryHandleTypeFlags handleTypes;
 
 #if defined(__APPLE__)
-                if (m_vkEmulation->supportsMoltenVk()) {
+                if (m_emu->instanceSupportsMoltenVK) {
                     // Using a different handle type when in MoltenVK mode
                     handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT|VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT;
-                } else {
+                }
+                else {
                     handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
                 }
 #elif defined(_WIN32)
@@ -5467,7 +5411,8 @@ class VkDecoderGlobalState::Impl {
 #endif
 
 #ifdef __linux__
-                if (m_vkEmulation->supportsDmaBuf() && deviceHasDmabufExt) {
+                if (m_emu->deviceInfo.supportsDmaBuf &&
+                    hasDeviceExtension(device, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
                     handleTypes |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
                 }
 #endif
@@ -5478,15 +5423,15 @@ class VkDecoderGlobalState::Impl {
                     .handleTypes = handleTypes,
                 };
                 vk_append_struct(&structChainIter, &*exportAllocateInfo);
-            } else if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled &&
+            } else if (m_emu->features.VulkanAllocateHostMemory.enabled &&
                        localAllocInfo.pNext == nullptr) {
-                if (!m_vkEmulation || !m_vkEmulation->supportsExternalMemoryHostProperties()) {
+                if (!m_emu || !m_emu->deviceInfo.supportsExternalMemoryHostProps) {
                     ERR("VK_EXT_EXTERNAL_MEMORY_HOST is not supported, cannot use "
                         "VulkanAllocateHostMemory");
                     return VK_ERROR_INCOMPATIBLE_DRIVER;
                 }
                 VkDeviceSize alignmentSize =
-                    m_vkEmulation->externalMemoryHostProperties().minImportedHostPointerAlignment;
+                    m_emu->deviceInfo.externalMemoryHostProps.minImportedHostPointerAlignment;
                 VkDeviceSize alignedSize = __ALIGN(localAllocInfo.allocationSize, alignmentSize);
                 localAllocInfo.allocationSize = alignedSize;
                 privateMemory =
@@ -5543,7 +5488,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mMemoryInfo, *pMemory);
         mMemoryInfo[*pMemory] = MemoryInfo();
@@ -5578,7 +5523,7 @@ class VkDecoderGlobalState::Impl {
         // When external blobs are on, we want to map memory only if a workaround is using it in
         // the gfxstream process. This happens when ASTC CPU emulation is on.
         bool needToMap =
-            (!m_vkEmulation->getFeatures().ExternalBlob.enabled ||
+            (!m_emu->features.ExternalBlob.enabled ||
              (deviceInfo->useAstcCpuDecompression && deviceInfo->emulateTextureAstc)) &&
             !createBlobInfoPtr;
 
@@ -5627,7 +5572,7 @@ class VkDecoderGlobalState::Impl {
             // to unmap vs. address space allocate and mapMemory leading to
             // mapping the same gpa twice)
             if (mUseOldMemoryCleanupPath) {
-                unmapMemoryAtGpa(memoryInfo.guestPhysAddr, memoryInfo.sizeToPage);
+                unmapMemoryAtGpaIfExists(memoryInfo.guestPhysAddr);
             }
         }
 
@@ -5639,7 +5584,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void freeMemoryLocked(VkDevice device, VulkanDispatch* deviceDispatch, VkDeviceMemory memory,
-                          const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                          const VkAllocationCallbacks* pAllocator) {
         auto memoryInfoIt = mMemoryInfo.find(memory);
         if (memoryInfoIt == mMemoryInfo.end()) return;
         auto& memoryInfo = memoryInfoIt->second;
@@ -5656,19 +5601,18 @@ class VkDecoderGlobalState::Impl {
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
         if (!device || !deviceDispatch) return;
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         freeMemoryLocked(device, deviceDispatch, memory, pAllocator);
     }
 
     VkResult on_vkMapMemory(android::base::BumpPool* pool, VkSnapshotApiCallInfo*, VkDevice,
                             VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
                             VkMemoryMapFlags flags, void** ppData) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         return on_vkMapMemoryLocked(0, memory, offset, size, flags, ppData);
     }
     VkResult on_vkMapMemoryLocked(VkDevice, VkDeviceMemory memory, VkDeviceSize offset,
-                                  VkDeviceSize size, VkMemoryMapFlags flags, void** ppData)
-        REQUIRES(mMutex) {
+                                  VkDeviceSize size, VkMemoryMapFlags flags, void** ppData) {
         auto* info = android::base::find(mMemoryInfo, memory);
         if (!info || !info->ptr) return VK_ERROR_MEMORY_MAP_FAILED;  // Invalid usage.
 
@@ -5683,7 +5627,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     uint8_t* getMappedHostPointer(VkDeviceMemory memory) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* info = android::base::find(mMemoryInfo, memory);
         if (!info) return nullptr;
@@ -5692,7 +5636,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     VkDeviceSize getDeviceMemorySize(VkDeviceMemory memory) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* info = android::base::find(mMemoryInfo, memory);
         if (!info) return 0;
@@ -5701,8 +5645,8 @@ class VkDecoderGlobalState::Impl {
     }
 
     bool usingDirectMapping() const {
-        return m_vkEmulation->getFeatures().GlDirectMem.enabled ||
-               m_vkEmulation->getFeatures().VirtioGpuNext.enabled;
+        return m_emu->features.GlDirectMem.enabled ||
+               m_emu->features.VirtioGpuNext.enabled;
     }
 
     HostFeatureSupport getHostFeatureSupport() const {
@@ -5710,16 +5654,17 @@ class VkDecoderGlobalState::Impl {
 
         if (!m_vk) return res;
 
-        res.supportsVulkan = m_vkEmulation != nullptr;
+        auto emu = getGlobalVkEmulation();
+
+        res.supportsVulkan = emu && emu->live;
 
         if (!res.supportsVulkan) return res;
 
-        const auto& props = m_vkEmulation->getPhysicalDeviceProperties();
+        const auto& props = emu->deviceInfo.physdevProps;
 
         res.supportsVulkan1_1 = props.apiVersion >= VK_API_VERSION_1_1;
-        res.useDeferredCommands = m_vkEmulation->deferredCommandsEnabled();
-        res.useCreateResourcesWithRequirements =
-            m_vkEmulation->createResourcesWithRequirementsEnabled();
+        res.useDeferredCommands = emu->useDeferredCommands;
+        res.useCreateResourcesWithRequirements = emu->useCreateResourcesWithRequirements;
 
         res.apiVersion = props.apiVersion;
         res.driverVersion = props.driverVersion;
@@ -5728,7 +5673,7 @@ class VkDecoderGlobalState::Impl {
         return res;
     }
 
-    bool hasInstanceExtension(VkInstance instance, const std::string& name) REQUIRES(mMutex) {
+    bool hasInstanceExtension(VkInstance instance, const std::string& name) {
         auto* info = android::base::find(mInstanceInfo, instance);
         if (!info) return false;
 
@@ -5739,7 +5684,7 @@ class VkDecoderGlobalState::Impl {
         return false;
     }
 
-    bool hasDeviceExtension(VkDevice device, const std::string& name) REQUIRES(mMutex) {
+    bool hasDeviceExtension(VkDevice device, const std::string& name) {
         auto* info = android::base::find(mDeviceInfo, device);
         if (!info) return false;
 
@@ -5797,7 +5742,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_INITIALIZATION_FAILED;
@@ -5823,9 +5768,9 @@ class VkDecoderGlobalState::Impl {
 
         AndroidNativeBufferInfo* anbInfo = imageInfo->anbInfo.get();
 
-        VkResult result =
-            anbInfo->on_vkAcquireImageANDROID(m_vkEmulation, vk, device, defaultQueue, defaultQueueFamilyIndex,
-                                              defaultQueueMutex, semaphore, usedFence);
+        VkResult result = setAndroidNativeImageSemaphoreSignaled(
+            vk, device, defaultQueue, defaultQueueFamilyIndex, defaultQueueMutex, semaphore,
+            usedFence, anbInfo);
         if (result != VK_SUCCESS) {
             return result;
         }
@@ -5858,7 +5803,7 @@ class VkDecoderGlobalState::Impl {
         auto queue = unbox_VkQueue(boxed_queue);
         auto vk = dispatch_VkQueue(boxed_queue);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* queueInfo = android::base::find(mQueueInfo, queue);
         if (!queueInfo) return VK_ERROR_INITIALIZATION_FAILED;
@@ -5873,20 +5818,20 @@ class VkDecoderGlobalState::Impl {
         if (!imageInfo) return VK_ERROR_INITIALIZATION_FAILED;
 
         auto* anbInfo = imageInfo->anbInfo.get();
-        if (anbInfo->isUsingNativeImage()) {
+        if (anbInfo->useVulkanNativeImage) {
             // vkQueueSignalReleaseImageANDROID() is only called by the Android framework's
             // implementation of vkQueuePresentKHR(). The guest application is responsible for
             // transitioning the image layout of the image passed to vkQueuePresentKHR() to
             // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR before the call. If the host is using native
             // Vulkan images where `image` is backed with the same memory as its ColorBuffer,
             // then we need to update the tracked layout for that ColorBuffer.
-            m_vkEmulation->setColorBufferCurrentLayout(anbInfo->getColorBufferHandle(),
+            setColorBufferCurrentLayout(anbInfo->colorBufferHandle,
                                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         }
 
-        return anbInfo->on_vkQueueSignalReleaseImageANDROID(
-            m_vkEmulation, vk, queueInfo->queueFamilyIndex, queue, queueInfo->queueMutex.get(),
-            waitSemaphoreCount, pWaitSemaphores, pNativeFenceFd);
+        return syncImageToColorBuffer(m_emu->callbacks, vk, queueInfo->queueFamilyIndex, queue,
+                                      queueInfo->queueMutex.get(), waitSemaphoreCount, pWaitSemaphores,
+                                      pNativeFenceFd, anbInfo);
     }
 
     VkResult on_vkMapMemoryIntoAddressSpaceGOOGLE(android::base::BumpPool* pool,
@@ -5895,13 +5840,13 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        if (!m_vkEmulation->getFeatures().GlDirectMem.enabled) {
+        if (!m_emu->features.GlDirectMem.enabled) {
             fprintf(stderr,
                     "FATAL: Tried to use direct mapping "
                     "while GlDirectMem is not enabled!\n");
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         if (mLogging) {
             INFO("%s: deviceMemory: 0x%llx pAddress: 0x%llx", __func__,
@@ -5924,7 +5869,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto virtioGpuContextIdOpt = getContextIdForDeviceLocked(device);
         if (!virtioGpuContextIdOpt) {
@@ -5938,33 +5883,25 @@ class VkDecoderGlobalState::Impl {
 
         hostBlobId = (info->blobId && !hostBlobId) ? info->blobId : hostBlobId;
 
-        if (m_vkEmulation->getFeatures().SystemBlob.enabled && info->sharedMemory.has_value()) {
+        if (m_emu->features.SystemBlob.enabled && info->sharedMemory.has_value()) {
             // We transfer ownership of the shared memory handle to the descriptor info.
             // The memory itself is destroyed only when all processes unmap / release their
             // handles.
             ExternalObjectManager::get()->addBlobDescriptorInfo(
                 virtioGpuContextId, hostBlobId, info->sharedMemory->releaseHandle(),
-                STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt);
-        } else if (m_vkEmulation->getFeatures().ExternalBlob.enabled) {
-#ifdef __APPLE__
-            if (m_vkEmulation->supportsMoltenVk()) {
-                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-                    << "ExternalBlob feature is not supported with MoltenVK";
-            }
-#endif
+                STREAM_MEM_HANDLE_TYPE_SHM, info->caching, std::nullopt);
+        } else if (m_emu->features.ExternalBlob.enabled) {
+            VkResult result;
 
+            DescriptorType handle;
+            uint32_t streamHandleType;
             struct VulkanInfo vulkanInfo = {
                 .memoryIndex = info->memoryIndex,
             };
-
-            auto deviceUuidOpt = m_vkEmulation->getDeviceUuid();
-            if (deviceUuidOpt) {
-                memcpy(vulkanInfo.deviceUUID, deviceUuidOpt->data(), sizeof(vulkanInfo.deviceUUID));
-            }
-            auto driverUuidOpt = m_vkEmulation->getDriverUuid();
-            if (driverUuidOpt) {
-                memcpy(vulkanInfo.driverUUID, driverUuidOpt->data(), sizeof(vulkanInfo.driverUUID));
-            }
+            memcpy(vulkanInfo.deviceUUID, m_emu->deviceInfo.idProps.deviceUUID,
+                   sizeof(vulkanInfo.deviceUUID));
+            memcpy(vulkanInfo.driverUUID, m_emu->deviceInfo.idProps.driverUUID,
+                   sizeof(vulkanInfo.driverUUID));
 
             if (snapshotsEnabled()) {
                 VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
@@ -5975,16 +5912,62 @@ class VkDecoderGlobalState::Impl {
                 info->needUnmap = true;
             }
 
-            auto exportedMemoryOpt = m_vkEmulation->exportMemoryHandle(device, memory);
-            if (!exportedMemoryOpt) {
-                return VK_ERROR_OUT_OF_HOST_MEMORY;
+#ifdef __unix__
+            VkMemoryGetFdInfoKHR getFd = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                .pNext = nullptr,
+                .memory = memory,
+                .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+            };
+
+            streamHandleType = STREAM_MEM_HANDLE_TYPE_OPAQUE_FD;
+#endif
+
+#ifdef __linux__
+            if (m_emu->deviceInfo.supportsDmaBuf &&
+                hasDeviceExtension(device, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+                getFd.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                streamHandleType = STREAM_MEM_HANDLE_TYPE_DMABUF;
             }
-            auto& exportedMemory = *exportedMemoryOpt;
+#endif
+
+#ifdef __unix__
+            result = m_emu->deviceInfo.getMemoryHandleFunc(device, &getFd, &handle);
+            if (result != VK_SUCCESS) {
+                return result;
+            }
+#endif
+
+#ifdef _WIN32
+            VkMemoryGetWin32HandleInfoKHR getHandle = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
+                .pNext = nullptr,
+                .memory = memory,
+                .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+            };
+
+            streamHandleType = STREAM_MEM_HANDLE_TYPE_OPAQUE_WIN32;
+
+            result = m_emu->deviceInfo.getMemoryHandleFunc(device, &getHandle, &handle);
+            if (result != VK_SUCCESS) {
+                return result;
+            }
+#endif
+
+#ifdef __APPLE__
+            if (m_emu->instanceSupportsMoltenVK) {
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                    << "ExternalBlob feature is not supported with MoltenVK";
+            }
+#endif
+
+            ManagedDescriptor managedHandle(handle);
             ExternalObjectManager::get()->addBlobDescriptorInfo(
-                virtioGpuContextId, hostBlobId, std::move(exportedMemory.descriptor),
-                exportedMemory.streamHandleType, info->caching,
-                std::optional<VulkanInfo>(vulkanInfo));
+                virtioGpuContextId, hostBlobId, std::move(managedHandle), streamHandleType,
+                info->caching, std::optional<VulkanInfo>(vulkanInfo));
         } else if (!info->needUnmap) {
+            auto device = unbox_VkDevice(boxed_device);
+            auto vk = dispatch_VkDevice(boxed_device);
             VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
             if (mapResult != VK_SUCCESS) {
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -6022,7 +6005,7 @@ class VkDecoderGlobalState::Impl {
                                                  VkSnapshotApiCallInfo*, VkDevice boxed_device,
                                                  VkDeviceMemory memory, uint64_t* pAddress,
                                                  uint64_t* pSize, uint64_t* pHostmemId) {
-        uint64_t hostBlobId = sNextHostBlobId++;
+        hostBlobId++;
         *pHostmemId = hostBlobId;
         return vkGetBlobInternal(boxed_device, memory, hostBlobId);
     }
@@ -6049,7 +6032,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         auto* commandPoolInfo = android::base::find(mCommandPoolInfo, pAllocateInfo->commandPool);
@@ -6088,7 +6071,7 @@ class VkDecoderGlobalState::Impl {
         if (result != VK_SUCCESS) {
             return result;
         }
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mCommandPoolInfo, *pCommandPool);
         mCommandPoolInfo[*pCommandPool] = CommandPoolInfo();
         auto& cmdPoolInfo = mCommandPoolInfo[*pCommandPool];
@@ -6120,7 +6103,7 @@ class VkDecoderGlobalState::Impl {
 
     void destroyCommandPoolLocked(VkDevice device, VulkanDispatch* deviceDispatch,
                                   VkCommandPool commandPool,
-                                  const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                                  const VkAllocationCallbacks* pAllocator) {
         auto commandPoolInfoIt = mCommandPoolInfo.find(commandPool);
         if (commandPoolInfoIt == mCommandPoolInfo.end()) return;
         auto& commandPoolInfo = commandPoolInfoIt->second;
@@ -6137,7 +6120,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyCommandPoolLocked(device, deviceDispatch, commandPool, pAllocator);
     }
 
@@ -6161,7 +6144,7 @@ class VkDecoderGlobalState::Impl {
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
         vk->vkCmdExecuteCommands(commandBuffer, commandBufferCount, pCommandBuffers);
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         CommandBufferInfo& cmdBuffer = mCommandBufferInfo[commandBuffer];
         cmdBuffer.subCmds.insert(cmdBuffer.subCmds.end(), pCommandBuffers,
                                  pCommandBuffers + commandBufferCount);
@@ -6228,10 +6211,10 @@ class VkDecoderGlobalState::Impl {
 
         std::unordered_set<HandleType> acquiredColorBuffers;
         std::unordered_set<HandleType> releasedColorBuffers;
-        if (!m_vkEmulation->getFeatures().GuestVulkanOnly.enabled) {
+        if (!m_emu->features.GuestVulkanOnly.enabled) {
             {
-                std::lock_guard<std::mutex> lock(mMutex);
-                for (uint32_t i = 0; i < submitCount; i++) {
+                std::lock_guard<std::recursive_mutex> lock(mLock);
+                for (int i = 0; i < submitCount; i++) {
                     for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
                         VkCommandBuffer cmdBuffer = getCommandBuffer(pSubmits[i], j);
                         CommandBufferInfo* cmdBufferInfo =
@@ -6261,22 +6244,21 @@ class VkDecoderGlobalState::Impl {
                         acquiredColorBuffers.merge(cmdBufferInfo->acquiredColorBuffers);
                         releasedColorBuffers.merge(cmdBufferInfo->releasedColorBuffers);
                         for (const auto& ite : cmdBufferInfo->cbLayouts) {
-                            m_vkEmulation->setColorBufferCurrentLayout(ite.first, ite.second);
+                            setColorBufferCurrentLayout(ite.first, ite.second);
                         }
                     }
                 }
             }
 
             for (HandleType cb : acquiredColorBuffers) {
-                m_vkEmulation->getCallbacks().invalidateColorBuffer(cb);
+                m_emu->callbacks.invalidateColorBuffer(cb);
             }
         }
 
         VkDevice device = VK_NULL_HANDLE;
         std::mutex* queueMutex = nullptr;
-
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             auto* queueInfo = android::base::find(mQueueInfo, queue);
             if (!queueInfo) {
                 ERR("vkQueueSubmit cannot find queue info for %p", queue);
@@ -6284,23 +6266,25 @@ class VkDecoderGlobalState::Impl {
             }
             device = queueInfo->device;
             queueMutex = queueInfo->queueMutex.get();
-        }
 
-        // Unsafe to release when snapshot enabled.
-        // Snapshot load might fail to find the shader modules if we release them here.
-        if (!snapshotsEnabled()) {
-            processDelayedRemovesForDevice(device);
+            // Unsafe to release when snapshot enabled.
+            // Snapshot load might fail to find the shader modules if we release them here.
+            if (!snapshotsEnabled()) {
+                sBoxedHandleManager.processDelayedRemovesGlobalStateLocked(device);
+            }
+
+            for (uint32_t i = 0; i < submitCount; i++) {
+                executePreprocessRecursive(pSubmits[i]);
+            }
         }
 
         VkFence usedFence = fence;
         DeviceOpWaitable queueCompletedWaitable;
         {
-            std::lock_guard<std::mutex> lock(mMutex);
-
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             auto* deviceInfo = android::base::find(mDeviceInfo, device);
             if (!deviceInfo) return VK_ERROR_INITIALIZATION_FAILED;
             DeviceOpBuilder builder(*deviceInfo->deviceOpTracker);
-
             if (VK_NULL_HANDLE == usedFence) {
                 // Note: This fence will be managed by the DeviceOpTracker after the
                 // OnQueueSubmittedWithFence call, so it does not need to be destroyed in the scope
@@ -6312,6 +6296,27 @@ class VkDecoderGlobalState::Impl {
             deviceInfo->deviceOpTracker->PollAndProcessGarbage();
         }
 
+        {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            std::unordered_set<HandleType> imageBarrierColorBuffers;
+            for (int i = 0; i < submitCount; i++) {
+                for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
+                    VkCommandBuffer cmdBuffer = getCommandBuffer(pSubmits[i], j);
+                    CommandBufferInfo* cmdBufferInfo =
+                        android::base::find(mCommandBufferInfo, cmdBuffer);
+                    if (cmdBufferInfo) {
+                        imageBarrierColorBuffers.merge(cmdBufferInfo->imageBarrierColorBuffers);
+                    }
+                }
+            }
+            auto* deviceInfo = android::base::find(mDeviceInfo, device);
+            if (!deviceInfo) return VK_ERROR_INITIALIZATION_FAILED;
+            for (const auto& colorBuffer : imageBarrierColorBuffers) {
+                setColorBufferLatestUse(colorBuffer, queueCompletedWaitable,
+                                        deviceInfo->deviceOpTracker);
+            }
+        }
+
         std::lock_guard<std::mutex> queueLock(*queueMutex);
         auto result = dispatchVkQueueSubmit(vk, queue, submitCount, pSubmits, usedFence);
 
@@ -6320,9 +6325,9 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             // Update image layouts
-            for (uint32_t i = 0; i < submitCount; i++) {
+            for (int i = 0; i < submitCount; i++) {
                 for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
                     VkCommandBuffer cmdBuffer = getCommandBuffer(pSubmits[i], j);
                     CommandBufferInfo* cmdBufferInfo =
@@ -6342,15 +6347,15 @@ class VkDecoderGlobalState::Impl {
             // Update latestUse for all wait/signal semaphores, to ensure that they
             // are never asynchronously destroyed before the queue submissions referencing
             // them have completed
-            for (uint32_t i = 0; i < submitCount; i++) {
-                for (uint32_t j = 0; j < getWaitSemaphoreCount(pSubmits[i]); j++) {
+            for (int i = 0; i < submitCount; i++) {
+                for (int j = 0; j < getWaitSemaphoreCount(pSubmits[i]); j++) {
                     SemaphoreInfo* semaphoreInfo =
                         android::base::find(mSemaphoreInfo, getWaitSemaphore(pSubmits[i], j));
                     if (semaphoreInfo) {
                         semaphoreInfo->latestUse = queueCompletedWaitable;
                     }
                 }
-                for (uint32_t j = 0; j < getSignalSemaphoreCount(pSubmits[i]); j++) {
+                for (int j = 0; j < getSignalSemaphoreCount(pSubmits[i]); j++) {
                     SemaphoreInfo* semaphoreInfo =
                         android::base::find(mSemaphoreInfo, getSignalSemaphore(pSubmits[i], j));
                     if (semaphoreInfo) {
@@ -6364,11 +6369,9 @@ class VkDecoderGlobalState::Impl {
             // waitForFence() on this fence.
             auto* fenceInfo = android::base::find(mFenceInfo, fence);
             if (fenceInfo) {
-                {
-                    std::unique_lock<std::mutex> fenceLock(fenceInfo->mutex);
-                    fenceInfo->state = FenceInfo::State::kWaitable;
-                }
-                fenceInfo->cv.notify_all();
+                fenceInfo->state = FenceInfo::State::kWaitable;
+                fenceInfo->lock.lock();
+                fenceInfo->cv.signalAndUnlock(&fenceInfo->lock);
                 // Also update the latestUse waitable for this fence, to ensure
                 // it is not asynchronously destroyed before all the waitables
                 // referencing it
@@ -6383,7 +6386,7 @@ class VkDecoderGlobalState::Impl {
             }
 
             for (HandleType cb : releasedColorBuffers) {
-                m_vkEmulation->getCallbacks().flushColorBuffer(cb);
+                m_emu->callbacks.flushColorBuffer(cb);
             }
         }
 
@@ -6399,16 +6402,17 @@ class VkDecoderGlobalState::Impl {
 
         std::mutex* queueMutex;
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             auto* queueInfo = android::base::find(mQueueInfo, queue);
             if (!queueInfo) return VK_SUCCESS;
             queueMutex = queueInfo->queueMutex.get();
         }
 
-        // TODO(b/379862480): register and track gpu workload to wait only for the
-        // necessary work when the virtual graphics queue is enabled, ie. not any
-        // other fences/work. It should not hold the queue lock/ql while waiting to allow
-        // submissions and other operations on the virtualized queue
+        if (mEnableVirtualVkQueue) {
+            // TODO(b/379862480): register and track gpu workload to wait only for them here, ie.
+            // not any other fences/work. It should not hold the queue lock/ql while waiting to
+            // allow submissions and other operations on the virtualized queue
+        }
 
         std::lock_guard<std::mutex> queueLock(*queueMutex);
         return vk->vkQueueWaitIdle(queue);
@@ -6420,11 +6424,11 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        m_vkEmulation->getDeviceLostHelper().onResetCommandBuffer(commandBuffer);
+        m_emu->deviceLostHelper.onResetCommandBuffer(commandBuffer);
 
         VkResult result = vk->vkResetCommandBuffer(commandBuffer, flags);
         if (VK_SUCCESS == result) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             auto& bufferInfo = mCommandBufferInfo[commandBuffer];
             bufferInfo.reset();
         }
@@ -6454,8 +6458,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void freeCommandBufferLocked(VkDevice device, VulkanDispatch* deviceDispatch,
-                                 VkCommandPool commandPool, VkCommandBuffer commandBuffer)
-        REQUIRES(mMutex) {
+                                 VkCommandPool commandPool, VkCommandBuffer commandBuffer) {
         auto commandBufferInfoIt = mCommandBufferInfo.find(commandBuffer);
         if (commandBufferInfoIt == mCommandBufferInfo.end()) {
             WARN("freeCommandBufferLocked cannot find %p", commandBuffer);
@@ -6478,10 +6481,10 @@ class VkDecoderGlobalState::Impl {
         if (!device || !deviceDispatch) return;
 
         for (uint32_t i = 0; i < commandBufferCount; i++) {
-            m_vkEmulation->getDeviceLostHelper().onFreeCommandBuffer(pCommandBuffers[i]);
+            m_emu->deviceLostHelper.onFreeCommandBuffer(pCommandBuffers[i]);
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         for (uint32_t i = 0; i < commandBufferCount; i++) {
             freeCommandBufferLocked(device, deviceDispatch, commandPool, pCommandBuffers[i]);
         }
@@ -6498,7 +6501,7 @@ class VkDecoderGlobalState::Impl {
             return;
         }
 
-        if (m_vkEmulation->getFeatures().VulkanExternalSync.enabled) {
+        if (m_emu->features.VulkanExternalSync.enabled) {
             // Cannot forward this call to driver because nVidia linux driver crahses on it.
             switch (pExternalSemaphoreInfo->handleType) {
                 case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT:
@@ -6611,7 +6614,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* info = android::base::find(mDescriptorUpdateTemplateInfo, descriptorUpdateTemplate);
         if (!info) return;
 
@@ -6637,7 +6640,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto* info = android::base::find(mDescriptorUpdateTemplateInfo, descriptorUpdateTemplate);
         if (!info) return;
 
@@ -6779,9 +6782,9 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        m_vkEmulation->getDeviceLostHelper().onBeginCommandBuffer(commandBuffer, vk);
+        m_emu->deviceLostHelper.onBeginCommandBuffer(commandBuffer, vk);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* commandBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
         if (!commandBufferInfo) return VK_ERROR_UNKNOWN;
@@ -6810,9 +6813,9 @@ class VkDecoderGlobalState::Impl {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
 
-        m_vkEmulation->getDeviceLostHelper().onEndCommandBuffer(commandBuffer, vk);
+        m_emu->deviceLostHelper.onEndCommandBuffer(commandBuffer, vk);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* commandBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
         if (!commandBufferInfo) return VK_ERROR_UNKNOWN;
@@ -6845,7 +6848,7 @@ class VkDecoderGlobalState::Impl {
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
         vk->vkCmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
         if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             auto* cmdBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
             if (cmdBufferInfo) {
                 cmdBufferInfo->computePipeline = pipeline;
@@ -6865,7 +6868,7 @@ class VkDecoderGlobalState::Impl {
                                     descriptorSetCount, pDescriptorSets, dynamicOffsetCount,
                                     pDynamicOffsets);
         if (descriptorSetCount) {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             auto* cmdBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
             if (cmdBufferInfo) {
                 cmdBufferInfo->descriptorLayout = layout;
@@ -6889,7 +6892,7 @@ class VkDecoderGlobalState::Impl {
         auto vk = dispatch_VkDevice(boxed_device);
         VkRenderPassCreateInfo createInfo;
         bool needReformat = false;
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -6933,7 +6936,7 @@ class VkDecoderGlobalState::Impl {
                                     VkRenderPass* pRenderPass) {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VkResult res = vk->vkCreateRenderPass2(device, pCreateInfo, pAllocator, pRenderPass);
         if (res != VK_SUCCESS) {
@@ -6956,8 +6959,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void destroyRenderPassLocked(VkDevice device, VulkanDispatch* deviceDispatch,
-                                 VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator)
-        REQUIRES(mMutex) {
+                                 VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator) {
         auto renderPassInfoIt = mRenderPassInfo.find(renderPass);
         if (renderPassInfoIt == mRenderPassInfo.end()) return;
         auto& renderPassInfo = renderPassInfoIt->second;
@@ -6974,7 +6976,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyRenderPassLocked(device, deviceDispatch, renderPass, pAllocator);
     }
 
@@ -6985,7 +6987,7 @@ class VkDecoderGlobalState::Impl {
             return false;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         CommandBufferInfo* cmdBufferInfo = android::base::find(mCommandBufferInfo, commandBuffer);
         if (!cmdBufferInfo) {
             ERR("VkCommandBuffer=%p not found in mCommandBufferInfo", commandBuffer);
@@ -7043,18 +7045,12 @@ class VkDecoderGlobalState::Impl {
                                       VkQueryResultFlags flags) {
         auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
         auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
-
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-
-            if (queryCount == 1 && stride == 0) {
-                // Some drivers don't seem to handle stride==0 very well.
-                // In fact, the spec does not say what should happen with stride==0.
-                // So we just use the largest stride possible.
-                stride = mBufferInfo[dstBuffer].size - dstOffset;
-            }
+        if (queryCount == 1 && stride == 0) {
+            // Some drivers don't seem to handle stride==0 very well.
+            // In fact, the spec does not say what should happen with stride==0.
+            // So we just use the largest stride possible.
+            stride = mBufferInfo[dstBuffer].size - dstOffset;
         }
-
         vk->vkCmdCopyQueryPoolResults(commandBuffer, queryPool, firstQuery, queryCount, dstBuffer,
                                       dstOffset, stride, flags);
     }
@@ -7073,7 +7069,7 @@ class VkDecoderGlobalState::Impl {
             return result;
         }
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VALIDATE_NEW_HANDLE_INFO_ENTRY(mFramebufferInfo, *pFramebuffer);
         auto& framebufferInfo = mFramebufferInfo[*pFramebuffer];
@@ -7084,7 +7080,7 @@ class VkDecoderGlobalState::Impl {
             // Track the Colorbuffers that would be written to.
             // It might be better to check for VK_QUEUE_FAMILY_EXTERNAL in pipeline barrier.
             // But the guest does not always add it to pipeline barrier.
-            for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+            for (int i = 0; i < pCreateInfo->attachmentCount; i++) {
                 auto* imageViewInfo = android::base::find(mImageViewInfo, pCreateInfo->pAttachments[i]);
                 if (imageViewInfo->boundColorBuffer.has_value()) {
                     framebufferInfo.attachedColorBuffers.push_back(
@@ -7107,7 +7103,7 @@ class VkDecoderGlobalState::Impl {
 
     void destroyFramebufferLocked(VkDevice device, VulkanDispatch* deviceDispatch,
                                   VkFramebuffer framebuffer,
-                                  const VkAllocationCallbacks* pAllocator) REQUIRES(mMutex) {
+                                  const VkAllocationCallbacks* pAllocator) {
         auto framebufferInfoIt = mFramebufferInfo.find(framebuffer);
         if (framebufferInfoIt == mFramebufferInfo.end()) return;
         auto& framebufferInfo = framebufferInfoIt->second;
@@ -7124,7 +7120,7 @@ class VkDecoderGlobalState::Impl {
         auto device = unbox_VkDevice(boxed_device);
         auto deviceDispatch = dispatch_VkDevice(boxed_device);
 
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         destroyFramebufferLocked(device, deviceDispatch, framebuffer, pAllocator);
     }
 
@@ -7253,24 +7249,10 @@ class VkDecoderGlobalState::Impl {
                                          VkSnapshotApiCallInfo* snapshotInfo, VkDevice boxed_device,
                                          VkFormat format, VkDeviceSize* pOffset,
                                          VkDeviceSize* pRowPitchAlignment) {
-        VkDeviceSize offset = 0u;
-        VkDeviceSize rowPitchAlignment = UINT_MAX;
+        if (mPerFormatLinearImageProperties.find(format) == mPerFormatLinearImageProperties.end()) {
+            VkDeviceSize offset = 0u;
+            VkDeviceSize rowPitchAlignment = UINT_MAX;
 
-        bool needToPopulate = false;
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-
-            auto it = mPerFormatLinearImageProperties.find(format);
-            if (it == mPerFormatLinearImageProperties.end()) {
-                needToPopulate = true;
-            } else {
-                const auto& properties = it->second;
-                offset = properties.offset;
-                rowPitchAlignment = properties.rowPitchAlignment;
-            }
-        }
-
-        if (needToPopulate) {
             for (uint32_t width = 64; width <= 256; width++) {
                 LinearImageCreateInfo linearImageCreateInfo = {
                     .extent =
@@ -7294,9 +7276,6 @@ class VkDecoderGlobalState::Impl {
                 offset = currOffset;
                 rowPitchAlignment = std::min(currRowPitchAlignment, rowPitchAlignment);
             }
-
-            std::lock_guard<std::mutex> lock(mMutex);
-
             mPerFormatLinearImageProperties[format] = LinearImageProperties{
                 .offset = offset,
                 .rowPitchAlignment = rowPitchAlignment,
@@ -7304,42 +7283,23 @@ class VkDecoderGlobalState::Impl {
         }
 
         if (pOffset) {
-            *pOffset = offset;
+            *pOffset = mPerFormatLinearImageProperties[format].offset;
         }
         if (pRowPitchAlignment) {
-            *pRowPitchAlignment = rowPitchAlignment;
+            *pRowPitchAlignment = mPerFormatLinearImageProperties[format].rowPitchAlignment;
         }
     }
 
     void on_vkGetLinearImageLayout2GOOGLE(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
                                           VkDevice boxed_device,
                                           const VkImageCreateInfo* pCreateInfo,
-                                          VkDeviceSize* pOffset, VkDeviceSize* pRowPitchAlignment)
-        EXCLUDES(mMutex) {
-        VkDeviceSize offset = 0u;
-        VkDeviceSize rowPitchAlignment = UINT_MAX;
-
+                                          VkDeviceSize* pOffset, VkDeviceSize* pRowPitchAlignment) {
         LinearImageCreateInfo linearImageCreateInfo = {
             .extent = pCreateInfo->extent,
             .format = pCreateInfo->format,
             .usage = pCreateInfo->usage,
         };
-
-        bool needToPopulate = false;
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-
-            auto it = mLinearImageProperties.find(linearImageCreateInfo);
-            if (it == mLinearImageProperties.end()) {
-                needToPopulate = true;
-            } else {
-                const auto& properties = it->second;
-                offset = properties.offset;
-                rowPitchAlignment = properties.rowPitchAlignment;
-            }
-        }
-
-        if (needToPopulate) {
+        if (mLinearImageProperties.find(linearImageCreateInfo) == mLinearImageProperties.end()) {
             auto device = unbox_VkDevice(boxed_device);
             auto vk = dispatch_VkDevice(boxed_device);
 
@@ -7363,11 +7323,9 @@ class VkDecoderGlobalState::Impl {
             vk->vkGetImageSubresourceLayout(device, image, &subresource, &subresourceLayout);
             vk->vkDestroyImage(device, image, nullptr);
 
-            offset = subresourceLayout.offset;
+            VkDeviceSize offset = subresourceLayout.offset;
             uint64_t rowPitch = subresourceLayout.rowPitch;
-            rowPitchAlignment = rowPitch & (~rowPitch + 1);
-
-            std::lock_guard<std::mutex> lock(mMutex);
+            VkDeviceSize rowPitchAlignment = rowPitch & (~rowPitch + 1);
 
             mLinearImageProperties[linearImageCreateInfo] = {
                 .offset = offset,
@@ -7376,10 +7334,10 @@ class VkDecoderGlobalState::Impl {
         }
 
         if (pOffset != nullptr) {
-            *pOffset = offset;
+            *pOffset = mLinearImageProperties[linearImageCreateInfo].offset;
         }
         if (pRowPitchAlignment != nullptr) {
-            *pRowPitchAlignment = rowPitchAlignment;
+            *pRowPitchAlignment = mLinearImageProperties[linearImageCreateInfo].rowPitchAlignment;
         }
     }
 
@@ -7405,16 +7363,18 @@ class VkDecoderGlobalState::Impl {
                                                     const VkDecoderContext& context) {
         // TODO : implement
     }
-    VkDescriptorSet getOrAllocateDescriptorSetFromPoolAndIdLocked(
-        VulkanDispatch* vk, VkDevice device, VkDescriptorPool pool, VkDescriptorSetLayout setLayout,
-        uint64_t poolId, uint32_t pendingAlloc, bool* didAlloc) REQUIRES(mMutex) {
+    VkDescriptorSet getOrAllocateDescriptorSetFromPoolAndId(VulkanDispatch* vk, VkDevice device,
+                                                            VkDescriptorPool pool,
+                                                            VkDescriptorSetLayout setLayout,
+                                                            uint64_t poolId, uint32_t pendingAlloc,
+                                                            bool* didAlloc) {
         auto* poolInfo = android::base::find(mDescriptorPoolInfo, pool);
         if (!poolInfo) {
             GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
                 << "descriptor pool " << pool << " not found ";
         }
 
-        BoxedHandleInfo* setHandleInfo = sBoxedHandleManager.get(poolId);
+        DispatchableHandleInfo<uint64_t>* setHandleInfo = sBoxedHandleManager.get(poolId);
 
         if (setHandleInfo->underlying) {
             if (pendingAlloc) {
@@ -7426,7 +7386,7 @@ class VkDecoderGlobalState::Impl {
                 };
                 vk->vkAllocateDescriptorSets(device, &dsAi, &allocedSet);
                 setHandleInfo->underlying = (uint64_t)allocedSet;
-                initDescriptorSetInfoLocked(device, pool, setLayout, poolId, allocedSet);
+                initDescriptorSetInfoLocked(pool, setLayout, poolId, allocedSet);
                 *didAlloc = true;
                 return allocedSet;
             } else {
@@ -7441,7 +7401,7 @@ class VkDecoderGlobalState::Impl {
                 };
                 vk->vkAllocateDescriptorSets(device, &dsAi, &allocedSet);
                 setHandleInfo->underlying = (uint64_t)allocedSet;
-                initDescriptorSetInfoLocked(device, pool, setLayout, poolId, allocedSet);
+                initDescriptorSetInfoLocked(pool, setLayout, poolId, allocedSet);
                 *didAlloc = true;
                 return allocedSet;
             } else {
@@ -7461,7 +7421,7 @@ class VkDecoderGlobalState::Impl {
         const uint32_t* pDescriptorSetPendingAllocation,
         const uint32_t* pDescriptorWriteStartingIndices, uint32_t pendingDescriptorWriteCount,
         const VkWriteDescriptorSet* pPendingDescriptorWrites) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VkDevice device;
 
@@ -7475,21 +7435,21 @@ class VkDecoderGlobalState::Impl {
             GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
                 << "queue " << queue << "(boxed: " << boxed_queue << ") with no device registered";
         }
-        on_vkQueueCommitDescriptorSetUpdatesGOOGLELocked(
+        on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
             pool, snapshotInfo, vk, device, descriptorPoolCount, pDescriptorPools,
             descriptorSetCount, pDescriptorSetLayouts, pDescriptorSetPoolIds,
             pDescriptorSetWhichPool, pDescriptorSetPendingAllocation,
             pDescriptorWriteStartingIndices, pendingDescriptorWriteCount, pPendingDescriptorWrites);
     }
 
-    void on_vkQueueCommitDescriptorSetUpdatesGOOGLELocked(
+    void on_vkQueueCommitDescriptorSetUpdatesGOOGLE(
         android::base::BumpPool* pool, VkSnapshotApiCallInfo* snapshotInfo, VulkanDispatch* vk,
         VkDevice device, uint32_t descriptorPoolCount, const VkDescriptorPool* pDescriptorPools,
         uint32_t descriptorSetCount, const VkDescriptorSetLayout* pDescriptorSetLayouts,
         const uint64_t* pDescriptorSetPoolIds, const uint32_t* pDescriptorSetWhichPool,
         const uint32_t* pDescriptorSetPendingAllocation,
         const uint32_t* pDescriptorWriteStartingIndices, uint32_t pendingDescriptorWriteCount,
-        const VkWriteDescriptorSet* pPendingDescriptorWrites) REQUIRES(mMutex) {
+        const VkWriteDescriptorSet* pPendingDescriptorWrites) {
         std::vector<VkDescriptorSet> setsToUpdate(descriptorSetCount, nullptr);
 
         bool didAlloc = false;
@@ -7499,7 +7459,7 @@ class VkDecoderGlobalState::Impl {
             uint32_t whichPool = pDescriptorSetWhichPool[i];
             uint32_t pendingAlloc = pDescriptorSetPendingAllocation[i];
             bool didAllocThisTime;
-            setsToUpdate[i] = getOrAllocateDescriptorSetFromPoolAndIdLocked(
+            setsToUpdate[i] = getOrAllocateDescriptorSetFromPoolAndId(
                 vk, device, pDescriptorPools[whichPool], pDescriptorSetLayouts[i], poolId,
                 pendingAlloc, &didAllocThisTime);
 
@@ -7537,7 +7497,7 @@ class VkDecoderGlobalState::Impl {
     void on_vkCollectDescriptorPoolIdsGOOGLE(android::base::BumpPool* pool, VkSnapshotApiCallInfo*,
                                              VkDevice device, VkDescriptorPool descriptorPool,
                                              uint32_t* pPoolIdCount, uint64_t* pPoolIds) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         auto& info = mDescriptorPoolInfo[descriptorPool];
         *pPoolIdCount = (uint32_t)info.poolIds.size();
 
@@ -7552,8 +7512,7 @@ class VkDecoderGlobalState::Impl {
         android::base::BumpPool*, VkSnapshotApiCallInfo* info, VkDevice boxed_device,
         const VkSamplerYcbcrConversionCreateInfo* pCreateInfo,
         const VkAllocationCallbacks* pAllocator, VkSamplerYcbcrConversion* pYcbcrConversion) {
-        if (m_vkEmulation->isYcbcrEmulationEnabled() &&
-            !m_vkEmulation->supportsSamplerYcbcrConversion()) {
+        if (m_emu->enableYcbcrEmulation && !m_emu->deviceInfo.supportsSamplerYcbcrConversion) {
             *pYcbcrConversion = new_boxed_non_dispatchable_VkSamplerYcbcrConversion(
                 (VkSamplerYcbcrConversion)((uintptr_t)0xffff0000ull));
             return VK_SUCCESS;
@@ -7573,8 +7532,7 @@ class VkDecoderGlobalState::Impl {
                                             VkDevice boxed_device,
                                             VkSamplerYcbcrConversion ycbcrConversion,
                                             const VkAllocationCallbacks* pAllocator) {
-        if (m_vkEmulation->isYcbcrEmulationEnabled() &&
-            !m_vkEmulation->supportsSamplerYcbcrConversion()) {
+        if (m_emu->enableYcbcrEmulation && !m_emu->deviceInfo.supportsSamplerYcbcrConversion) {
             return;
         }
         auto device = unbox_VkDevice(boxed_device);
@@ -7597,7 +7555,7 @@ class VkDecoderGlobalState::Impl {
         }
 
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
             FilterPhysicalDevicesLocked(instance, vk, physicalDevices);
         }
 
@@ -7629,7 +7587,22 @@ class VkDecoderGlobalState::Impl {
     }
 
     void on_DeviceLost() {
-        m_vkEmulation->getDeviceLostHelper().onDeviceLost();
+        {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+
+            std::vector<DeviceLostHelper::DeviceWithQueues> devicesToQueues;
+            for (const auto& [device, deviceInfo] : mDeviceInfo) {
+                auto& deviceToQueues = devicesToQueues.emplace_back();
+                deviceToQueues.device = device;
+                deviceToQueues.deviceDispatch = dispatch_VkDevice(deviceInfo.boxed);
+                for (const auto& [queueIndex, queues] : deviceInfo.queues) {
+                    deviceToQueues.queues.insert(deviceToQueues.queues.end(), queues.begin(),
+                                                 queues.end());
+                }
+            }
+            m_emu->deviceLostHelper.onDeviceLost(devicesToQueues);
+        }
+
         GFXSTREAM_ABORT(FatalError(VK_ERROR_DEVICE_LOST));
     }
 
@@ -7644,99 +7617,81 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
-    VkResult waitForFences(VkDevice unboxed_device, VulkanDispatch* vk, uint32_t fenceCount,
-                           const VkFence* pFences, VkBool32 waitAll, uint64_t timeout, bool checkWaitState) {
-        if (!fenceCount) {
-            return VK_SUCCESS;
-        }
-
-        const auto startTime = std::chrono::system_clock::now();
-        for (uint32_t i = 0; i < fenceCount; i++) {
-            VkFence fence = pFences[i];
-            {
-                std::mutex* fenceMutex = nullptr;
-                std::condition_variable* cv = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(mMutex);
-                    auto* fenceInfo = android::base::find(mFenceInfo, fence);
-                    if (!fenceInfo) {
-                        ERR("%s: Invalid fence information! (%p)", __func__, fence);
-                        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-                    }
-
-                    if (unboxed_device != fenceInfo->device || vk != fenceInfo->vk) {
-                        ERR("%s: Invalid fence device! (%p, %p, %p)", __func__, fence,
-                            unboxed_device, fenceInfo->device);
-                        return VK_ERROR_OUT_OF_HOST_MEMORY;
-                    }
-
-                    fenceMutex = &fenceInfo->mutex;
-                    cv = &fenceInfo->cv;
-                }
-
-                // Vulkan specs require fences of vkQueueSubmit to be *externally
-                // synchronized*, i.e. we cannot submit a queue while waiting for the
-                // fence in another thread. For threads that call this function, they
-                // have to wait until a vkQueueSubmit() using this fence is called
-                // before calling vkWaitForFences(). So we use a conditional variable
-                // and mutex for thread synchronization.
-                //
-                // See:
-                // https://www.khronos.org/registry/vulkan/specs/1.2/html/vkspec.html#fundamentals-threadingbehavior
-                // https://github.com/KhronosGroup/Vulkan-LoaderAndValidationLayers/issues/519
-
-                // Current implementation does not respect waitAll here.
-                if (checkWaitState) {
-                    std::unique_lock<std::mutex> lock(*fenceMutex);
-                    cv->wait(lock, [this, fence] {
-                        std::lock_guard<std::mutex> lock(mMutex);
-                        auto* fenceInfo = android::base::find(mFenceInfo, fence);
-                        if (!fenceInfo) {
-                            GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-                                << "Fence was destroyed while waiting.";
-                        }
-
-                        // Block vkWaitForFences calls until the fence is waitable
-                        // Should also allow 'kWaiting' stage as the user can call
-                        // vkWaitForFences multiple times on the same fence.
-                        if (fenceInfo->state == FenceInfo::State::kNotWaitable) {
-                            return false;
-                        }
-                        fenceInfo->state = FenceInfo::State::kWaiting;
-                        return true;
-                    });
-                }
-            }
-        }
-
-        const auto endTime = std::chrono::system_clock::now();
-        const uint64_t timePassed = std::chrono::nanoseconds(endTime - startTime).count();
-        const uint64_t timeoutLeft = (timeout > timePassed) ? timeout - timePassed : 0;
-        return vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll, timeoutLeft);
-    }
-
-    VkResult waitForFence(VkFence fence, uint64_t timeout) {
+    VkResult waitForFence(VkFence boxed_fence, uint64_t timeout) {
+        VkFence fence = unbox_VkFence(boxed_fence);
         VkDevice device;
         VulkanDispatch* vk;
+        StaticLock* fenceLock;
+        ConditionVariable* cv;
         {
-            std::lock_guard<std::mutex> lock(mMutex);
-            auto* fenceInfo = android::base::find(mFenceInfo, fence);
-            if (!fenceInfo) {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            if (fence == VK_NULL_HANDLE || mFenceInfo.find(fence) == mFenceInfo.end()) {
                 // No fence, could be a semaphore.
                 // TODO: Async wait for semaphores
                 return VK_SUCCESS;
             }
 
-            device = fenceInfo->device;
-            vk = fenceInfo->vk;
+            // Vulkan specs require fences of vkQueueSubmit to be *externally
+            // synchronized*, i.e. we cannot submit a queue while waiting for the
+            // fence in another thread. For threads that call this function, they
+            // have to wait until a vkQueueSubmit() using this fence is called
+            // before calling vkWaitForFences(). So we use a conditional variable
+            // and mutex for thread synchronization.
+            //
+            // See:
+            // https://www.khronos.org/registry/vulkan/specs/1.2/html/vkspec.html#fundamentals-threadingbehavior
+            // https://github.com/KhronosGroup/Vulkan-LoaderAndValidationLayers/issues/519
+
+            device = mFenceInfo[fence].device;
+            vk = mFenceInfo[fence].vk;
+            fenceLock = &mFenceInfo[fence].lock;
+            cv = &mFenceInfo[fence].cv;
         }
 
-        return waitForFences(device, vk, 1, &fence, true, timeout, true);
+        fenceLock->lock();
+        cv->wait(fenceLock, [this, fence] {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            if (mFenceInfo[fence].state == FenceInfo::State::kWaitable) {
+                mFenceInfo[fence].state = FenceInfo::State::kWaiting;
+                return true;
+            }
+            return false;
+        });
+        fenceLock->unlock();
+
+        {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            if (mFenceInfo.find(fence) == mFenceInfo.end()) {
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+                    << "Fence was destroyed before vkWaitForFences call.";
+            }
+        }
+
+        return vk->vkWaitForFences(device, /* fenceCount */ 1u, &fence,
+                                   /* waitAll */ false, timeout);
     }
 
+    VkResult getFenceStatus(VkFence boxed_fence) {
+        VkFence fence = unbox_VkFence(boxed_fence);
+        VkDevice device;
+        VulkanDispatch* vk;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mLock);
+            if (fence == VK_NULL_HANDLE || mFenceInfo.find(fence) == mFenceInfo.end()) {
+                // No fence, could be a semaphore.
+                // TODO: Async get status for semaphores
+                return VK_SUCCESS;
+            }
+
+            device = mFenceInfo[fence].device;
+            vk = mFenceInfo[fence].vk;
+        }
+
+        return vk->vkGetFenceStatus(device, fence);
+    }
 
     AsyncResult registerQsriCallback(VkImage boxed_image, VkQsriTimeline::Callback callback) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
 
         VkImage image = try_unbox_VkImage(boxed_image);
         if (image == VK_NULL_HANDLE) return AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
@@ -7750,7 +7705,20 @@ class VkDecoderGlobalState::Impl {
             ERR("Attempted to register QSRI callback on VkImage:%p without ANB info.", image);
             return AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
         }
-        return anbInfo->registerQsriCallback(image, std::move(callback));
+        if (!anbInfo->vk) {
+            ERR("Attempted to register QSRI callback on VkImage:%p with uninitialized ANB info.",
+                image);
+            return AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
+        }
+        // Could be null or mismatched image, check later
+        if (image != anbInfo->image) {
+            ERR("Attempted on register QSRI callback on VkImage:%p with wrong image %p.", image,
+                anbInfo->image);
+            return AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
+        }
+
+        anbInfo->qsriTimeline->registerCallbackForNextPresentAndPoll(std::move(callback));
+        return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
     }
 
 #define GUEST_EXTERNAL_MEMORY_HANDLE_TYPES                                \
@@ -7764,15 +7732,15 @@ class VkDecoderGlobalState::Impl {
                                                          uint32_t count) {
         VkExternalMemoryProperties* mut = (VkExternalMemoryProperties*)props;
         for (uint32_t i = 0; i < count; ++i) {
-            mut[i] = m_vkEmulation->transformExternalMemoryProperties_tohost(mut[i]);
+            mut[i] = transformExternalMemoryProperties_tohost(mut[i]);
         }
     }
     void transformImpl_VkExternalMemoryProperties_fromhost(const VkExternalMemoryProperties* props,
                                                            uint32_t count) {
         VkExternalMemoryProperties* mut = (VkExternalMemoryProperties*)props;
         for (uint32_t i = 0; i < count; ++i) {
-            mut[i] = m_vkEmulation->transformExternalMemoryProperties_fromhost(
-                mut[i], GUEST_EXTERNAL_MEMORY_HANDLE_TYPES);
+            mut[i] = transformExternalMemoryProperties_fromhost(mut[i],
+                                                                GUEST_EXTERNAL_MEMORY_HANDLE_TYPES);
         }
     }
 
@@ -7781,7 +7749,7 @@ class VkDecoderGlobalState::Impl {
         for (uint32_t i = 0; i < count; i++) {
             VkImageCreateInfo& imageCreateInfo =
                 const_cast<VkImageCreateInfo&>(pImageCreateInfos[i]);
-            VkExternalMemoryImageCreateInfo* pExternalMemoryImageCi =
+            const VkExternalMemoryImageCreateInfo* pExternalMemoryImageCi =
                 vk_find_struct<VkExternalMemoryImageCreateInfo>(&imageCreateInfo);
             bool importAndroidHardwareBuffer =
                 pExternalMemoryImageCi &&
@@ -7789,12 +7757,6 @@ class VkDecoderGlobalState::Impl {
                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
             const VkNativeBufferANDROID* pNativeBufferANDROID =
                 vk_find_struct<VkNativeBufferANDROID>(&imageCreateInfo);
-
-            if (pExternalMemoryImageCi && pExternalMemoryImageCi->handleTypes &
-                                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
-                pExternalMemoryImageCi->handleTypes |=
-                    m_vkEmulation->getDefaultExternalMemoryHandleType();
-            }
 
             // If the VkImage is going to bind to a ColorBuffer, we have to make sure the VkImage
             // that backs the ColorBuffer is created with identical parameters. From the spec: If
@@ -7832,17 +7794,15 @@ class VkDecoderGlobalState::Impl {
                 // For AHardwareBufferImage binding, we can't know which ColorBuffer this
                 // to-be-created VkImage will bind to, so we try our best to infer the creation
                 // parameters.
-                colorBufferVkImageCi = m_vkEmulation->generateColorBufferVkImageCreateInfo(
+                colorBufferVkImageCi = generateColorBufferVkImageCreateInfo(
                     resolvedFormat, imageCreateInfo.extent.width, imageCreateInfo.extent.height,
                     imageCreateInfo.tiling);
                 importSourceDebug = "AHardwareBuffer";
             } else if (pNativeBufferANDROID) {
                 // For native buffer binding, we can query the creation parameters from handle.
                 uint32_t cbHandle = *static_cast<const uint32_t*>(pNativeBufferANDROID->handle);
-
-                const auto colorBufferInfoOpt = m_vkEmulation->getColorBufferInfo(cbHandle);
-                if (colorBufferInfoOpt) {
-                    const auto& colorBufferInfo = *colorBufferInfoOpt;
+                auto colorBufferInfo = getColorBufferInfo(cbHandle);
+                if (colorBufferInfo.handle == cbHandle) {
                     colorBufferVkImageCi =
                         std::make_unique<VkImageCreateInfo>(colorBufferInfo.imageCreateInfoShallow);
                 } else {
@@ -7946,40 +7906,38 @@ class VkDecoderGlobalState::Impl {
         GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "Not yet implemented.";
     }
 
-#define DEFINE_EXTERNAL_HANDLE_TYPE_TRANSFORM(type, field)                                      \
-    void transformImpl_##type##_tohost(const type* props, uint32_t count) {                     \
-        type* mut = (type*)props;                                                               \
-        for (uint32_t i = 0; i < count; ++i) {                                                  \
-            mut[i].field =                                                                      \
-                (VkExternalMemoryHandleTypeFlagBits)                                            \
-                    m_vkEmulation->transformExternalMemoryHandleTypeFlags_tohost(mut[i].field); \
-        }                                                                                       \
-    }                                                                                           \
-    void transformImpl_##type##_fromhost(const type* props, uint32_t count) {                   \
-        type* mut = (type*)props;                                                               \
-        for (uint32_t i = 0; i < count; ++i) {                                                  \
-            mut[i].field = (VkExternalMemoryHandleTypeFlagBits)                                 \
-                               m_vkEmulation->transformExternalMemoryHandleTypeFlags_fromhost(  \
-                                   mut[i].field, GUEST_EXTERNAL_MEMORY_HANDLE_TYPES);           \
-        }                                                                                       \
+#define DEFINE_EXTERNAL_HANDLE_TYPE_TRANSFORM(type, field)                                         \
+    void transformImpl_##type##_tohost(const type* props, uint32_t count) {                        \
+        type* mut = (type*)props;                                                                  \
+        for (uint32_t i = 0; i < count; ++i) {                                                     \
+            mut[i].field =                                                                         \
+                (VkExternalMemoryHandleTypeFlagBits)transformExternalMemoryHandleTypeFlags_tohost( \
+                    mut[i].field);                                                                 \
+        }                                                                                          \
+    }                                                                                              \
+    void transformImpl_##type##_fromhost(const type* props, uint32_t count) {                      \
+        type* mut = (type*)props;                                                                  \
+        for (uint32_t i = 0; i < count; ++i) {                                                     \
+            mut[i].field = (VkExternalMemoryHandleTypeFlagBits)                                    \
+                transformExternalMemoryHandleTypeFlags_fromhost(                                   \
+                    mut[i].field, GUEST_EXTERNAL_MEMORY_HANDLE_TYPES);                             \
+        }                                                                                          \
     }
 
-#define DEFINE_EXTERNAL_MEMORY_PROPERTIES_TRANSFORM(type)                                 \
-    void transformImpl_##type##_tohost(const type* props, uint32_t count) {               \
-        type* mut = (type*)props;                                                         \
-        for (uint32_t i = 0; i < count; ++i) {                                            \
-            mut[i].externalMemoryProperties =                                             \
-                m_vkEmulation->transformExternalMemoryProperties_tohost(                  \
-                    mut[i].externalMemoryProperties);                                     \
-        }                                                                                 \
-    }                                                                                     \
-    void transformImpl_##type##_fromhost(const type* props, uint32_t count) {             \
-        type* mut = (type*)props;                                                         \
-        for (uint32_t i = 0; i < count; ++i) {                                            \
-            mut[i].externalMemoryProperties =                                             \
-                m_vkEmulation->transformExternalMemoryProperties_fromhost(                \
-                    mut[i].externalMemoryProperties, GUEST_EXTERNAL_MEMORY_HANDLE_TYPES); \
-        }                                                                                 \
+#define DEFINE_EXTERNAL_MEMORY_PROPERTIES_TRANSFORM(type)                                  \
+    void transformImpl_##type##_tohost(const type* props, uint32_t count) {                \
+        type* mut = (type*)props;                                                          \
+        for (uint32_t i = 0; i < count; ++i) {                                             \
+            mut[i].externalMemoryProperties =                                              \
+                transformExternalMemoryProperties_tohost(mut[i].externalMemoryProperties); \
+        }                                                                                  \
+    }                                                                                      \
+    void transformImpl_##type##_fromhost(const type* props, uint32_t count) {              \
+        type* mut = (type*)props;                                                          \
+        for (uint32_t i = 0; i < count; ++i) {                                             \
+            mut[i].externalMemoryProperties = transformExternalMemoryProperties_fromhost(  \
+                mut[i].externalMemoryProperties, GUEST_EXTERNAL_MEMORY_HANDLE_TYPES);      \
+        }                                                                                  \
     }
 
     DEFINE_EXTERNAL_HANDLE_TYPE_TRANSFORM(VkPhysicalDeviceExternalImageFormatInfo, handleType)
@@ -7990,13 +7948,171 @@ class VkDecoderGlobalState::Impl {
     DEFINE_EXTERNAL_MEMORY_PROPERTIES_TRANSFORM(VkExternalImageFormatProperties)
     DEFINE_EXTERNAL_MEMORY_PROPERTIES_TRANSFORM(VkExternalBufferProperties)
 
-    BoxedHandle newGlobalHandle(const BoxedHandleInfo& item, BoxedHandleTypeTag typeTag) {
-        return sBoxedHandleManager.add(item, typeTag);
+    uint64_t newGlobalHandle(const DispatchableHandleInfo<uint64_t>& item,
+                             BoxedHandleTypeTag typeTag) {
+        if (!mCreatedHandlesForSnapshotLoad.empty() &&
+            (mCreatedHandlesForSnapshotLoad.size() - mCreatedHandlesForSnapshotLoadIndex > 0)) {
+            auto handle = mCreatedHandlesForSnapshotLoad[mCreatedHandlesForSnapshotLoadIndex];
+            VKDGS_LOG("use handle: 0x%lx underlying 0x%lx", handle, item.underlying);
+            ++mCreatedHandlesForSnapshotLoadIndex;
+            auto res = sBoxedHandleManager.addFixed(handle, item, typeTag);
+
+            return res;
+        } else {
+            return sBoxedHandleManager.add(item, typeTag);
+        }
+    }
+
+#define DEFINE_BOXED_DISPATCHABLE_HANDLE_API_IMPL(type)                                           \
+    type new_boxed_##type(type underlying, VulkanDispatch* dispatch, bool ownDispatch) {          \
+        DispatchableHandleInfo<uint64_t> item;                                                    \
+        item.underlying = (uint64_t)underlying;                                                   \
+        item.dispatch = dispatch ? dispatch : new VulkanDispatch;                                 \
+        item.ownDispatch = ownDispatch;                                                           \
+        item.ordMaintInfo = new OrderMaintenanceInfo;                                             \
+        item.readStream = nullptr;                                                                \
+        auto res = (type)newGlobalHandle(item, Tag_##type);                                       \
+        return res;                                                                               \
+    }                                                                                             \
+    void delete_##type(type boxed) {                                                              \
+        if (!boxed) return;                                                                       \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) return;                                                                         \
+        releaseOrderMaintInfo(elt->ordMaintInfo);                                                 \
+        if (elt->readStream) {                                                                    \
+            sReadStreamRegistry.push(elt->readStream);                                            \
+            elt->readStream = nullptr;                                                            \
+        }                                                                                         \
+        sBoxedHandleManager.remove((uint64_t)boxed);                                              \
+    }                                                                                             \
+    OrderMaintenanceInfo* ordmaint_##type(type boxed) {                                           \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) return 0;                                                                       \
+        auto info = elt->ordMaintInfo;                                                            \
+        if (!info) return 0;                                                                      \
+        acquireOrderMaintInfo(info);                                                              \
+        return info;                                                                              \
+    }                                                                                             \
+    VulkanMemReadingStream* readstream_##type(type boxed) {                                       \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) return 0;                                                                       \
+        auto stream = elt->readStream;                                                            \
+        if (!stream) {                                                                            \
+            stream = sReadStreamRegistry.pop(getFeatures());                                      \
+            elt->readStream = stream;                                                             \
+        }                                                                                         \
+        return stream;                                                                            \
+    }                                                                                             \
+    VulkanDispatch* dispatch_##type(type boxed) {                                                 \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) {                                                                               \
+            ERR("%s: Failed to unbox %p", __func__, boxed);                                       \
+            return nullptr;                                                                       \
+        }                                                                                         \
+        return elt->dispatch;                                                                     \
+    }
+
+#define DEFINE_BOXED_NON_DISPATCHABLE_HANDLE_API_IMPL(type)                                       \
+    type new_boxed_non_dispatchable_##type(type underlying) {                                     \
+        DispatchableHandleInfo<uint64_t> item;                                                    \
+        item.underlying = (uint64_t)underlying;                                                   \
+        auto res = (type)newGlobalHandle(item, Tag_##type);                                       \
+        return res;                                                                               \
+    }                                                                                             \
+    void delayed_delete_##type(type boxed, VkDevice device, std::function<void()> callback) {     \
+        sBoxedHandleManager.removeDelayed((uint64_t)boxed, device, callback);                     \
+    }                                                                                             \
+    void delete_##type(type boxed) { sBoxedHandleManager.remove((uint64_t)boxed); }               \
+    void set_boxed_non_dispatchable_##type(type boxed, type underlying) {                         \
+        DispatchableHandleInfo<uint64_t> item;                                                    \
+        item.underlying = (uint64_t)underlying;                                                   \
+        sBoxedHandleManager.update((uint64_t)boxed, item, Tag_##type);                            \
+    }                                                                                             \
+    type unboxed_to_boxed_non_dispatchable_##type(type unboxed) {                                 \
+        AutoLock lock(sBoxedHandleManager.lock);                                                  \
+        return (type)sBoxedHandleManager.getBoxedFromUnboxedLocked((uint64_t)(uintptr_t)unboxed); \
+    }                                                                                             \
+    type unbox_##type(type boxed) {                                                               \
+        AutoLock lock(sBoxedHandleManager.lock);                                                  \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) {                                                                               \
+            if constexpr (!std::is_same_v<type, VkFence>) {                                       \
+                GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))                                   \
+                    << "Unbox " << boxed << " failed, not found.";                                \
+            }                                                                                     \
+            return VK_NULL_HANDLE;                                                                \
+        }                                                                                         \
+        return (type)elt->underlying;                                                             \
+    }                                                                                             \
+    type try_unbox_##type(type boxed) {                                                           \
+        AutoLock lock(sBoxedHandleManager.lock);                                                  \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) {                                                                               \
+            WARN("%s: Failed to unbox %p", __func__, boxed);                                      \
+            return VK_NULL_HANDLE;                                                                \
+        }                                                                                         \
+        return (type)elt->underlying;                                                             \
+    }
+
+    GOLDFISH_VK_LIST_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_DISPATCHABLE_HANDLE_API_IMPL)
+    GOLDFISH_VK_LIST_NON_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_NON_DISPATCHABLE_HANDLE_API_IMPL)
+
+#define DEFINE_BOXED_DISPATCHABLE_HANDLE_API_REGULAR_UNBOX_IMPL(type)                             \
+    type unbox_##type(type boxed) {                                                               \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt){                                                                                \
+            ERR("%s: Failed to unbox %p", __func__, boxed);                                       \
+            return VK_NULL_HANDLE;                                                                \
+        }                                                                                         \
+        return (type)elt->underlying;                                                             \
+    }                                                                                             \
+    type try_unbox_##type(type boxed) {                                                           \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt){                                                                                \
+            WARN("%s: Failed to unbox %p", __func__, boxed);                                      \
+            return VK_NULL_HANDLE;                                                                \
+        }                                                                                         \
+        return (type)elt->underlying;                                                             \
+    }                                                                                             \
+    type unboxed_to_boxed_##type(type unboxed) {                                                  \
+        AutoLock lock(sBoxedHandleManager.lock);                                                  \
+        return (type)sBoxedHandleManager.getBoxedFromUnboxedLocked((uint64_t)(uintptr_t)unboxed); \
+    }
+
+    GOLDFISH_VK_LIST_DISPATCHABLE_REGULAR_UNBOX_HANDLE_TYPES(DEFINE_BOXED_DISPATCHABLE_HANDLE_API_REGULAR_UNBOX_IMPL)
+
+    // Custom unbox_* functions or GOLDFISH_VK_LIST_DISPATCHABLE_CUSTOM_UNBOX_HANDLE_TYPES
+    // VkQueue objects can be virtual, meaning that multiple boxed queues can map into a single
+    // physical queue on the host GPU. Some conversion is needed for unboxing to physical.
+    VkQueue unbox_VkQueueImp(VkQueue boxed) {
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);
+        if (!elt) {
+            return VK_NULL_HANDLE;
+        }
+        const uint64_t unboxedQueue64 = elt->underlying;
+        if (mEnableVirtualVkQueue) {
+            // Clear virtual bit and unbox into the actual physical queue handle
+            return (VkQueue)(unboxedQueue64 & ~QueueInfo::kVirtualQueueBit);
+        }
+        return (VkQueue)(unboxedQueue64);
+    }
+    VkQueue unbox_VkQueue(VkQueue boxed) {
+        VkQueue unboxed = unbox_VkQueueImp(boxed);
+        if (unboxed == VK_NULL_HANDLE) {
+            ERR("%s: Failed to unbox %p", __func__, boxed);
+        }
+        return unboxed;
+    }
+    VkQueue try_unbox_VkQueue(VkQueue boxed) {
+        VkQueue unboxed = unbox_VkQueueImp(boxed);
+        if (unboxed == VK_NULL_HANDLE) {
+            WARN("%s: Failed to unbox %p", __func__, boxed);
+        }
+        return unboxed;
     }
 
     VkDecoderSnapshot* snapshot() { return &mSnapshot; }
-
-    bool isSnapshotCurrentlyLoading() const { return mSnapshotState == SnapshotState::Loading; }
+    SnapshotState getSnapshotState() { return mSnapshotState; }
 
    private:
     bool isEmulatedInstanceExtension(const char* name) const {
@@ -8093,7 +8209,7 @@ class VkDecoderGlobalState::Impl {
             res.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
         }
 #elif defined(__APPLE__)
-        if (m_vkEmulation->supportsMoltenVk()) {
+        if (m_emu->instanceSupportsMoltenVK) {
             if (hasDeviceExtension(properties, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
                 res.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
             }
@@ -8114,7 +8230,7 @@ class VkDecoderGlobalState::Impl {
 #ifdef __linux__
         // A dma-buf is a Linux kernel construct, commonly used with open-source DRM drivers.
         // See https://docs.kernel.org/driver-api/dma-buf.html for details.
-        if (m_vkEmulation->supportsDmaBuf() &&
+        if (m_emu->deviceInfo.supportsDmaBuf &&
             hasDeviceExtension(properties, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
             res.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         }
@@ -8151,28 +8267,28 @@ class VkDecoderGlobalState::Impl {
             }
         }
 
-        if (m_vkEmulation->supportsExternalMemoryCapabilities()) {
+        if (m_emu->instanceSupportsExternalMemoryCapabilities) {
             res.push_back(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
         }
 
-        if (m_vkEmulation->supportsExternalSemaphoreCapabilities()) {
+        if (m_emu->instanceSupportsExternalSemaphoreCapabilities) {
             res.push_back(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
         }
 
-        if (m_vkEmulation->supportsExternalFenceCapabilities()) {
+        if (m_emu->instanceSupportsExternalFenceCapabilities) {
             res.push_back(VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME);
         }
 
-        if (m_vkEmulation->debugUtilsEnabled()) {
+        if (m_emu->debugUtilsAvailableAndRequested) {
             res.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         }
 
-        if (m_vkEmulation->supportsSurfaces()) {
+        if (m_emu->instanceSupportsSurface) {
             res.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
         }
 
 #if defined(__APPLE__)
-        if (m_vkEmulation->supportsMoltenVk()) {
+        if (m_emu->instanceSupportsMoltenVK) {
             res.push_back(VK_MVK_MACOS_SURFACE_EXTENSION_NAME);
             res.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
         }
@@ -8182,7 +8298,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     bool getDefaultQueueForDeviceLocked(VkDevice device, VkQueue* queue, uint32_t* queueFamilyIndex,
-                                        std::mutex** queueMutex) REQUIRES(mMutex) {
+                                        std::mutex** queueMutex) {
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         if (!deviceInfo) return false;
 
@@ -8213,7 +8329,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     void updateImageMemorySizeLocked(VkDevice device, VkImage image,
-                                     VkMemoryRequirements* pMemoryRequirements) REQUIRES(mMutex) {
+                                     VkMemoryRequirements* pMemoryRequirements) {
         auto* deviceInfo = android::base::find(mDeviceInfo, device);
         if (!deviceInfo->emulateTextureEtc2 && !deviceInfo->emulateTextureAstc) {
             return;
@@ -8228,8 +8344,8 @@ class VkDecoderGlobalState::Impl {
     }
 
     // Whether the VkInstance associated with this physical device was created by ANGLE
-    bool isAngleInstanceLocked(VkPhysicalDevice physicalDevice, VulkanDispatch* vk)
-        REQUIRES(mMutex) {
+    bool isAngleInstance(VkPhysicalDevice physicalDevice, VulkanDispatch* vk) {
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         VkInstance* instance = android::base::find(mPhysicalDeviceToInstance, physicalDevice);
         if (!instance) return false;
         InstanceInfo* instanceInfo = android::base::find(mInstanceInfo, *instance);
@@ -8237,43 +8353,34 @@ class VkDecoderGlobalState::Impl {
         return instanceInfo->isAngle;
     }
 
-    bool enableEmulatedEtc2Locked(VkPhysicalDevice physicalDevice, VulkanDispatch* vk)
-        REQUIRES(mMutex) {
-        if (!m_vkEmulation->isEtc2EmulationEnabled()) return false;
+    bool enableEmulatedEtc2(VkPhysicalDevice physicalDevice, VulkanDispatch* vk) {
+        if (!m_emu->enableEtc2Emulation) return false;
 
         // Don't enable ETC2 emulation for ANGLE, let it do its own emulation.
-        return !isAngleInstanceLocked(physicalDevice, vk);
+        return !isAngleInstance(physicalDevice, vk);
     }
 
-    bool enableEmulatedAstcLocked(VkPhysicalDevice physicalDevice, VulkanDispatch* vk)
-        REQUIRES(mMutex) {
-        if (m_vkEmulation->getAstcLdrEmulationMode() == AstcEmulationMode::Disabled) {
+    bool enableEmulatedAstc(VkPhysicalDevice physicalDevice, VulkanDispatch* vk) {
+        if (m_emu->astcLdrEmulationMode == AstcEmulationMode::Disabled) {
             return false;
         }
 
         // Don't enable ASTC emulation for ANGLE, let it do its own emulation.
-        return !isAngleInstanceLocked(physicalDevice, vk);
+        return !isAngleInstance(physicalDevice, vk);
     }
 
-    bool needEmulatedEtc2(VkPhysicalDevice physicalDevice, VulkanDispatch* vk) EXCLUDES(mMutex) {
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            if (!enableEmulatedEtc2Locked(physicalDevice, vk)) {
-                return false;
-            }
+    bool needEmulatedEtc2(VkPhysicalDevice physicalDevice, VulkanDispatch* vk) {
+        if (!enableEmulatedEtc2(physicalDevice, vk)) {
+            return false;
         }
-
         VkPhysicalDeviceFeatures feature;
         vk->vkGetPhysicalDeviceFeatures(physicalDevice, &feature);
         return !feature.textureCompressionETC2;
     }
 
-    bool needEmulatedAstc(VkPhysicalDevice physicalDevice, VulkanDispatch* vk) EXCLUDES(mMutex) {
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            if (!enableEmulatedAstcLocked(physicalDevice, vk)) {
-                return false;
-            }
+    bool needEmulatedAstc(VkPhysicalDevice physicalDevice, VulkanDispatch* vk) {
+        if (!enableEmulatedAstc(physicalDevice, vk)) {
+            return false;
         }
         VkPhysicalDeviceFeatures feature;
         vk->vkGetPhysicalDeviceFeatures(physicalDevice, &feature);
@@ -8282,7 +8389,7 @@ class VkDecoderGlobalState::Impl {
 
     void getSupportedFenceHandleTypes(VulkanDispatch* vk, VkPhysicalDevice physicalDevice,
                                       uint32_t* supportedFenceHandleTypes) {
-        if (!m_vkEmulation->supportsExternalFenceCapabilities()) {
+        if (!m_emu->instanceSupportsExternalFenceCapabilities) {
             return;
         }
 
@@ -8319,7 +8426,7 @@ class VkDecoderGlobalState::Impl {
 
     void getSupportedSemaphoreHandleTypes(VulkanDispatch* vk, VkPhysicalDevice physicalDevice,
                                           uint32_t* supportedBinarySemaphoreHandleTypes) {
-        if (!m_vkEmulation->supportsExternalSemaphoreCapabilities()) {
+        if (!m_emu->instanceSupportsExternalSemaphoreCapabilities) {
             return;
         }
 
@@ -8359,7 +8466,7 @@ class VkDecoderGlobalState::Impl {
         bool hasGetPhysicalDeviceFeatures2KHR = false;
 
         {
-            std::lock_guard<std::mutex> lock(mMutex);
+            std::lock_guard<std::recursive_mutex> lock(mLock);
 
             auto* physdevInfo = android::base::find(mPhysdevInfo, physicalDevice);
             if (!physdevInfo) {
@@ -8404,7 +8511,7 @@ class VkDecoderGlobalState::Impl {
     }
 
     bool isEmulatedCompressedTexture(VkFormat format, VkPhysicalDevice physicalDevice,
-                                     VulkanDispatch* vk) EXCLUDES(mMutex) {
+                                     VulkanDispatch* vk) {
         return (gfxstream::vk::isEtc2(format) && needEmulatedEtc2(physicalDevice, vk)) ||
                (gfxstream::vk::isAstc(format) && needEmulatedAstc(physicalDevice, vk));
     }
@@ -8440,7 +8547,7 @@ class VkDecoderGlobalState::Impl {
         std::function<void(VkPhysicalDevice, VkFormat, VkFormatProperties1or2*)>
             getPhysicalDeviceFormatPropertiesFunc,
         VulkanDispatch* vk, VkPhysicalDevice physicalDevice, VkFormat format,
-        VkFormatProperties1or2* pFormatProperties) EXCLUDES(mMutex) {
+        VkFormatProperties1or2* pFormatProperties) {
         if (isEmulatedCompressedTexture(format, physicalDevice, vk)) {
             getPhysicalDeviceFormatPropertiesFunc(
                 physicalDevice, CompressedImageInfo::getOutputFormat(format),
@@ -8449,6 +8556,30 @@ class VkDecoderGlobalState::Impl {
             return;
         }
         getPhysicalDeviceFormatPropertiesFunc(physicalDevice, format, pFormatProperties);
+    }
+
+    void executePreprocessRecursive(int level, VkCommandBuffer cmdBuffer) {
+        auto* cmdBufferInfo = android::base::find(mCommandBufferInfo, cmdBuffer);
+        if (!cmdBufferInfo) return;
+        for (const auto& func : cmdBufferInfo->preprocessFuncs) {
+            func();
+        }
+        // TODO: fix
+        // for (const auto& subCmd : cmdBufferInfo->subCmds) {
+        // executePreprocessRecursive(level + 1, subCmd);
+        // }
+    }
+
+    void executePreprocessRecursive(const VkSubmitInfo& submit) {
+        for (uint32_t c = 0; c < submit.commandBufferCount; c++) {
+            executePreprocessRecursive(0, submit.pCommandBuffers[c]);
+        }
+    }
+
+    void executePreprocessRecursive(const VkSubmitInfo2& submit) {
+        for (uint32_t c = 0; c < submit.commandBufferInfoCount; c++) {
+            executePreprocessRecursive(0, submit.pCommandBufferInfos[c].commandBuffer);
+        }
     }
 
     template <typename VkHandleToInfoMap,
@@ -8466,31 +8597,26 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
-    void extractDeviceAndDependenciesLocked(VkDevice device,
-                                            InstanceObjects::DeviceObjects& deviceObjects) REQUIRES(mMutex) {
+    void extractDeviceAndDependenciesLocked(VkDevice device, InstanceObjects::DeviceObjects& deviceObjects) {
         extractInfosWithDeviceInto(device, mBufferInfo, deviceObjects.buffers);
         extractInfosWithDeviceInto(device, mCommandBufferInfo, deviceObjects.commandBuffers);
         extractInfosWithDeviceInto(device, mCommandPoolInfo, deviceObjects.commandPools);
         extractInfosWithDeviceInto(device, mDescriptorPoolInfo, deviceObjects.descriptorPools);
-        extractInfosWithDeviceInto(device, mDescriptorSetInfo, deviceObjects.descriptorSets);
-        extractInfosWithDeviceInto(device, mDescriptorSetLayoutInfo,
-                                   deviceObjects.descriptorSetLayouts);
-        extractInfosWithDeviceInto(device, mMemoryInfo, deviceObjects.memories);
+        extractInfosWithDeviceInto(device, mDescriptorSetLayoutInfo, deviceObjects.descriptorSetLayouts);
         extractInfosWithDeviceInto(device, mFenceInfo, deviceObjects.fences);
         extractInfosWithDeviceInto(device, mFramebufferInfo, deviceObjects.framebuffers);
         extractInfosWithDeviceInto(device, mImageInfo, deviceObjects.images);
         extractInfosWithDeviceInto(device, mImageViewInfo, deviceObjects.imageViews);
+        extractInfosWithDeviceInto(device, mMemoryInfo, deviceObjects.memories);
         extractInfosWithDeviceInto(device, mPipelineCacheInfo, deviceObjects.pipelineCaches);
-        extractInfosWithDeviceInto(device, mPipelineLayoutInfo, deviceObjects.pipelineLayouts);
-        extractInfosWithDeviceInto(device, mPipelineInfo, deviceObjects.pipelines);
         extractInfosWithDeviceInto(device, mQueueInfo, deviceObjects.queues);
+        extractInfosWithDeviceInto(device, mPipelineInfo, deviceObjects.pipelines);
         extractInfosWithDeviceInto(device, mRenderPassInfo, deviceObjects.renderPasses);
-        extractInfosWithDeviceInto(device, mSamplerInfo, deviceObjects.samplers);
         extractInfosWithDeviceInto(device, mSemaphoreInfo, deviceObjects.semaphores);
         extractInfosWithDeviceInto(device, mShaderModuleInfo, deviceObjects.shaderModules);
     }
 
-    void extractInstanceAndDependenciesLocked(VkInstance instance, InstanceObjects& objects) REQUIRES(mMutex) {
+    void extractInstanceAndDependenciesLocked(VkInstance instance, InstanceObjects& objects) {
         auto instanceInfoIt = mInstanceInfo.find(instance);
         if (instanceInfoIt == mInstanceInfo.end()) return;
         auto& instanceInfo = instanceInfoIt->second;
@@ -8547,8 +8673,7 @@ class VkDecoderGlobalState::Impl {
 
             LOG_CALLS_VERBOSE("destroyDeviceObjects: %zu semaphores.", deviceObjects.semaphores.size());
             for (auto& [semaphore, semaphoreInfo] : deviceObjects.semaphores) {
-                destroySemaphoreWithExclusiveInfo(device, deviceDispatch, semaphore,
-                                                  deviceObjects.device.mapped(), semaphoreInfo,
+                destroySemaphoreWithExclusiveInfo(device, deviceDispatch, semaphore, semaphoreInfo,
                                                   nullptr);
             }
 
@@ -8625,12 +8750,6 @@ class VkDecoderGlobalState::Impl {
                                                       pipelineCacheInfo, nullptr);
             }
 
-            LOG_CALLS_VERBOSE("destroyDeviceObjects: %zu pipelineLayouts.", deviceObjects.pipelineLayouts.size());
-            for (auto& [pipelineLayout, pipelineLayoutInfo] : deviceObjects.pipelineLayouts) {
-                destroyPipelineLayoutWithExclusiveInfo(device, deviceDispatch, pipelineLayout,
-                                                      pipelineLayoutInfo, nullptr);
-            }
-
             LOG_CALLS_VERBOSE("destroyDeviceObjects: %zu framebuffers.", deviceObjects.framebuffers.size());
             for (auto& [framebuffer, framebufferInfo] : deviceObjects.framebuffers) {
                 destroyFramebufferWithExclusiveInfo(device, deviceDispatch, framebuffer,
@@ -8660,12 +8779,6 @@ class VkDecoderGlobalState::Impl {
         }
 
         m_vk->vkDestroyInstance(instance, nullptr);
-        INFO("Destroyed VkInstance:%p for application:%s engine:%s.", instance,
-             instanceInfo.applicationName.c_str(), instanceInfo.engineName.c_str());
-
-#ifdef CONFIG_AEMU
-        m_vkEmulation->getCallbacks().unregisterVulkanInstance((uint64_t)instance);
-#endif
         delete_VkInstance(instanceInfo.boxed);
         LOG_CALLS_VERBOSE("destroyInstanceObjects: finished.");
     }
@@ -8825,24 +8938,24 @@ class VkDecoderGlobalState::Impl {
 
     void registerDescriptorUpdateTemplate(VkDescriptorUpdateTemplate descriptorUpdateTemplate,
                                           const DescriptorUpdateTemplateInfo& info) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         mDescriptorUpdateTemplateInfo[descriptorUpdateTemplate] = info;
     }
 
     void unregisterDescriptorUpdateTemplate(VkDescriptorUpdateTemplate descriptorUpdateTemplate) {
-        std::lock_guard<std::mutex> lock(mMutex);
+        std::lock_guard<std::recursive_mutex> lock(mLock);
         mDescriptorUpdateTemplateInfo.erase(descriptorUpdateTemplate);
     }
 
     // Returns the VkInstance associated with a VkDevice, or null if it's not found
-    VkInstance* deviceToInstanceLocked(VkDevice device) REQUIRES(mMutex) {
+    VkInstance* deviceToInstanceLocked(VkDevice device) {
         auto* physicalDevice = android::base::find(mDeviceToPhysicalDevice, device);
         if (!physicalDevice) return nullptr;
         return android::base::find(mPhysicalDeviceToInstance, *physicalDevice);
     }
 
     VulkanDispatch* m_vk;
-    VkEmulation* m_vkEmulation;
+    VkEmulation* m_emu;
     emugl::RenderDocWithMultipleVkInstances* mRenderDocWithMultipleVkInstances = nullptr;
     bool mSnapshotsEnabled = false;
     bool mBatchedDescriptorSetUpdateEnabled = false;
@@ -8850,8 +8963,9 @@ class VkDecoderGlobalState::Impl {
     bool mLogging = false;
     bool mVerbosePrints = false;
     bool mUseOldMemoryCleanupPath = false;
+    bool mEnableVirtualVkQueue = false;
 
-    std::mutex mMutex;
+    std::recursive_mutex mLock;
 
     bool isBindingFeasibleForAlloc(const DescriptorPoolInfo::PoolState& poolState,
                                    const VkDescriptorSetLayoutBinding& binding) {
@@ -8885,8 +8999,7 @@ class VkDecoderGlobalState::Impl {
         poolState.used -= binding.descriptorCount;
     }
 
-    VkResult validateDescriptorSetAllocLocked(const VkDescriptorSetAllocateInfo* pAllocateInfo)
-        REQUIRES(mMutex) {
+    VkResult validateDescriptorSetAllocLocked(const VkDescriptorSetAllocateInfo* pAllocateInfo) {
         auto* poolInfo = android::base::find(mDescriptorPoolInfo, pAllocateInfo->descriptorPool);
         if (!poolInfo) return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -8948,39 +9061,33 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
-    // Info tracking for vulkan objects
-    std::unordered_map<VkInstance, InstanceInfo> mInstanceInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkPhysicalDevice, PhysicalDeviceInfo> mPhysdevInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkDevice, DeviceInfo> mDeviceInfo GUARDED_BY(mMutex);
+    std::unordered_map<VkInstance, InstanceInfo> mInstanceInfo;
+    std::unordered_map<VkPhysicalDevice, PhysicalDeviceInfo> mPhysdevInfo;
+    std::unordered_map<VkDevice, DeviceInfo> mDeviceInfo;
+    std::unordered_map<VkImage, ImageInfo> mImageInfo;
+    std::unordered_map<VkImageView, ImageViewInfo> mImageViewInfo;
+    std::unordered_map<VkSampler, SamplerInfo> mSamplerInfo;
+    std::unordered_map<VkCommandBuffer, CommandBufferInfo> mCommandBufferInfo;
+    std::unordered_map<VkCommandPool, CommandPoolInfo> mCommandPoolInfo;
+    // TODO: release CommandBufferInfo when a command pool is reset/released
+    std::unordered_map<VkQueue, QueueInfo> mQueueInfo;
+    std::unordered_map<VkBuffer, BufferInfo> mBufferInfo;
+    std::unordered_map<VkDeviceMemory, MemoryInfo> mMemoryInfo;
+    std::unordered_map<VkShaderModule, ShaderModuleInfo> mShaderModuleInfo;
+    std::unordered_map<VkPipelineCache, PipelineCacheInfo> mPipelineCacheInfo;
+    std::unordered_map<VkPipeline, PipelineInfo> mPipelineInfo;
+    std::unordered_map<VkRenderPass, RenderPassInfo> mRenderPassInfo;
+    std::unordered_map<VkFramebuffer, FramebufferInfo> mFramebufferInfo;
+    std::unordered_map<VkSemaphore, SemaphoreInfo> mSemaphoreInfo;
+    std::unordered_map<VkFence, FenceInfo> mFenceInfo;
+    std::unordered_map<VkDescriptorSetLayout, DescriptorSetLayoutInfo> mDescriptorSetLayoutInfo;
+    std::unordered_map<VkDescriptorPool, DescriptorPoolInfo> mDescriptorPoolInfo;
+    std::unordered_map<VkDescriptorSet, DescriptorSetInfo> mDescriptorSetInfo;
 
     // Back-reference to the physical device associated with a particular
     // VkDevice, and the VkDevice corresponding to a VkQueue.
-    std::unordered_map<VkDevice, VkPhysicalDevice> mDeviceToPhysicalDevice GUARDED_BY(mMutex);
-    std::unordered_map<VkPhysicalDevice, VkInstance> mPhysicalDeviceToInstance GUARDED_BY(mMutex);
-
-    // Device objects
-    std::unordered_map<VkBuffer, BufferInfo> mBufferInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkCommandBuffer, CommandBufferInfo> mCommandBufferInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkCommandPool, CommandPoolInfo> mCommandPoolInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkDescriptorPool, DescriptorPoolInfo> mDescriptorPoolInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkDescriptorSet, DescriptorSetInfo> mDescriptorSetInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkDescriptorSetLayout, DescriptorSetLayoutInfo> mDescriptorSetLayoutInfo
-        GUARDED_BY(mMutex);
-    std::unordered_map<VkDescriptorUpdateTemplate, DescriptorUpdateTemplateInfo>
-        mDescriptorUpdateTemplateInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkDeviceMemory, MemoryInfo> mMemoryInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkFence, FenceInfo> mFenceInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkFramebuffer, FramebufferInfo> mFramebufferInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkImage, ImageInfo> mImageInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkImageView, ImageViewInfo> mImageViewInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkPipeline, PipelineInfo> mPipelineInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkPipelineCache, PipelineCacheInfo> mPipelineCacheInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkPipelineLayout, PipelineLayoutInfo> mPipelineLayoutInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkQueue, QueueInfo> mQueueInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkRenderPass, RenderPassInfo> mRenderPassInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkSampler, SamplerInfo> mSamplerInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkSemaphore, SemaphoreInfo> mSemaphoreInfo GUARDED_BY(mMutex);
-    std::unordered_map<VkShaderModule, ShaderModuleInfo> mShaderModuleInfo GUARDED_BY(mMutex);
+    std::unordered_map<VkDevice, VkPhysicalDevice> mDeviceToPhysicalDevice;
+    std::unordered_map<VkPhysicalDevice, VkInstance> mPhysicalDeviceToInstance;
 
 #ifdef _WIN32
     int mSemaphoreId = 1;
@@ -8992,23 +9099,33 @@ class VkDecoderGlobalState::Impl {
         ++mSemaphoreId;
         return res;
     }
-    std::unordered_map<int, VkSemaphore> mExternalSemaphoresById GUARDED_BY(mMutex);
+    std::unordered_map<int, VkSemaphore> mExternalSemaphoresById;
 #endif
+    std::unordered_map<VkDescriptorUpdateTemplate, DescriptorUpdateTemplateInfo>
+        mDescriptorUpdateTemplateInfo;
 
     VkDecoderSnapshot mSnapshot;
-    enum class SnapshotState {
-        Normal,
-        Saving,
-        Loading,
-    };
-    SnapshotState mSnapshotState = SnapshotState::Normal;
+
+    std::vector<uint64_t> mCreatedHandlesForSnapshotLoad;
+    size_t mCreatedHandlesForSnapshotLoadIndex = 0;
 
     // NOTE: Only present during snapshot loading. This is needed to associate
     // `VkDevice`s with Virtio GPU context ids because API calls are not currently
     // replayed on the "same" RenderThread which originally made the API call so
     // RenderThreadInfoVk::ctx_id is not available.
-    std::optional<std::unordered_map<VkDevice, uint32_t>> mSnapshotLoadVkDeviceToVirtioCpuContextId
-        GUARDED_BY(mMutex);
+    std::optional<std::unordered_map<VkDevice, uint32_t>> mSnapshotLoadVkDeviceToVirtioCpuContextId;
+
+    Lock mOccupiedGpasLock;
+    // Back-reference to the VkDeviceMemory that is occupying a particular
+    // guest physical address
+    struct OccupiedGpaInfo {
+        VulkanDispatch* vk;
+        VkDevice device;
+        VkDeviceMemory memory;
+        uint64_t gpa;
+        size_t sizeToPage;
+    };
+    std::unordered_map<uint64_t, OccupiedGpaInfo> mOccupiedGpas;
 
     struct LinearImageCreateInfo {
         VkExtent3D extent;
@@ -9061,34 +9178,24 @@ class VkDecoderGlobalState::Impl {
     };
 
     // TODO(liyl): Remove after removing the old vkGetLinearImageLayoutGOOGLE.
-    std::unordered_map<VkFormat, LinearImageProperties> mPerFormatLinearImageProperties
-        GUARDED_BY(mMutex);
+    std::unordered_map<VkFormat, LinearImageProperties> mPerFormatLinearImageProperties;
 
     std::unordered_map<LinearImageCreateInfo, LinearImageProperties, LinearImageCreateInfo::Hash>
-        mLinearImageProperties GUARDED_BY(mMutex);
+        mLinearImageProperties;
+
+    SnapshotState mSnapshotState = SnapshotState::Normal;
 };
 
-VkDecoderGlobalState::VkDecoderGlobalState(VkEmulation* emulation)
-    : mImpl(new VkDecoderGlobalState::Impl(emulation)) {}
+VkDecoderGlobalState::VkDecoderGlobalState() : mImpl(new VkDecoderGlobalState::Impl()) {}
 
 VkDecoderGlobalState::~VkDecoderGlobalState() = default;
 
 static VkDecoderGlobalState* sGlobalDecoderState = nullptr;
 
 // static
-void VkDecoderGlobalState::initialize(VkEmulation* emulation) {
-    if (sGlobalDecoderState) {
-        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
-            << "Attempted to re-initialize VkDecoderGlobalState.";
-    }
-    sGlobalDecoderState = new VkDecoderGlobalState(emulation);
-}
-
-// static
 VkDecoderGlobalState* VkDecoderGlobalState::get() {
-    if (!sGlobalDecoderState) {
-        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "VkDecoderGlobalState not initialized.";
-    }
+    if (sGlobalDecoderState) return sGlobalDecoderState;
+    sGlobalDecoderState = new VkDecoderGlobalState;
     return sGlobalDecoderState;
 }
 
@@ -9103,12 +9210,12 @@ bool VkDecoderGlobalState::snapshotsEnabled() const { return mImpl->snapshotsEna
 bool VkDecoderGlobalState::batchedDescriptorSetUpdateEnabled() const { return mImpl->batchedDescriptorSetUpdateEnabled(); }
 
 uint64_t VkDecoderGlobalState::newGlobalVkGenericHandle() {
-    BoxedHandleInfo item;                                                    \
+    DispatchableHandleInfo<uint64_t> item;                                                    \
     return mImpl->newGlobalHandle(item, Tag_VkGeneric);
 }
 
-bool VkDecoderGlobalState::isSnapshotCurrentlyLoading() const {
-    return mImpl->isSnapshotCurrentlyLoading();
+VkDecoderGlobalState::SnapshotState VkDecoderGlobalState::getSnapshotState() const {
+    return mImpl->getSnapshotState();
 }
 
 const gfxstream::host::FeatureSet& VkDecoderGlobalState::getFeatures() const { return mImpl->getFeatures(); }
@@ -9120,6 +9227,18 @@ void VkDecoderGlobalState::save(android::base::Stream* stream) { mImpl->save(str
 void VkDecoderGlobalState::load(android::base::Stream* stream, GfxApiLogger& gfxLogger,
                                 HealthMonitor<>* healthMonitor) {
     mImpl->load(stream, gfxLogger, healthMonitor);
+}
+
+void VkDecoderGlobalState::lock() { mImpl->lock(); }
+
+void VkDecoderGlobalState::unlock() { mImpl->unlock(); }
+
+size_t VkDecoderGlobalState::setCreatedHandlesForSnapshotLoad(const unsigned char* buffer) {
+    return mImpl->setCreatedHandlesForSnapshotLoad(buffer);
+}
+
+void VkDecoderGlobalState::clearCreatedHandlesForSnapshotLoad() {
+    mImpl->clearCreatedHandlesForSnapshotLoad();
 }
 
 VkResult VkDecoderGlobalState::on_vkEnumerateInstanceVersion(android::base::BumpPool* pool,
@@ -9464,21 +9583,6 @@ void VkDecoderGlobalState::on_vkDestroySemaphore(android::base::BumpPool* pool,
     mImpl->on_vkDestroySemaphore(pool, snapshotInfo, device, semaphore, pAllocator);
 }
 
-VkResult VkDecoderGlobalState::on_vkWaitSemaphores(android::base::BumpPool* pool,
-                                                   VkSnapshotApiCallInfo* snapshotInfo,
-                                                   VkDevice device,
-                                                   const VkSemaphoreWaitInfo* pWaitInfo,
-                                                   uint64_t timeout) {
-    return mImpl->on_vkWaitSemaphores(pool, snapshotInfo, device, pWaitInfo, timeout);
-}
-
-VkResult VkDecoderGlobalState::on_vkSignalSemaphore(android::base::BumpPool* pool,
-                                                   VkSnapshotApiCallInfo* snapshotInfo,
-                                                   VkDevice device,
-                                                   const VkSemaphoreSignalInfo* pSignalInfo) {
-    return mImpl->on_vkSignalSemaphore(pool, snapshotInfo, device, pSignalInfo);
-}
-
 VkResult VkDecoderGlobalState::on_vkCreateFence(android::base::BumpPool* pool,
                                                 VkSnapshotApiCallInfo* snapshotInfo,
                                                 VkDevice device,
@@ -9486,21 +9590,6 @@ VkResult VkDecoderGlobalState::on_vkCreateFence(android::base::BumpPool* pool,
                                                 const VkAllocationCallbacks* pAllocator,
                                                 VkFence* pFence) {
     return mImpl->on_vkCreateFence(pool, snapshotInfo, device, pCreateInfo, pAllocator, pFence);
-}
-
-VkResult VkDecoderGlobalState::on_vkGetFenceStatus(android::base::BumpPool* pool,
-                                                   VkSnapshotApiCallInfo* snapshotInfo,
-                                                   VkDevice device, VkFence fence) {
-    return mImpl->on_vkGetFenceStatus(pool, snapshotInfo, device, fence);
-}
-
-VkResult VkDecoderGlobalState::on_vkWaitForFences(android::base::BumpPool* pool,
-                                                  VkSnapshotApiCallInfo* snapshotInfo,
-                                                  VkDevice device, uint32_t fenceCount,
-                                                  const VkFence* pFences, VkBool32 waitAll,
-                                                  uint64_t timeout) {
-    return mImpl->on_vkWaitForFences(pool, snapshotInfo, device, fenceCount, pFences, waitAll,
-                                     timeout);
 }
 
 VkResult VkDecoderGlobalState::on_vkResetFences(android::base::BumpPool* pool,
@@ -9615,22 +9704,6 @@ void VkDecoderGlobalState::on_vkDestroyPipelineCache(android::base::BumpPool* po
                                                      VkPipelineCache pipelineCache,
                                                      const VkAllocationCallbacks* pAllocator) {
     mImpl->on_vkDestroyPipelineCache(pool, snapshotInfo, boxed_device, pipelineCache, pAllocator);
-}
-
-VkResult VkDecoderGlobalState::on_vkCreatePipelineLayout(
-    android::base::BumpPool* pool, VkSnapshotApiCallInfo* snapshotInfo, VkDevice boxed_device,
-    const VkPipelineLayoutCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator,
-    VkPipelineLayout* pPipelineLayout) {
-    return mImpl->on_vkCreatePipelineLayout(pool, snapshotInfo, boxed_device, pCreateInfo,
-                                           pAllocator, pPipelineLayout);
-}
-
-void VkDecoderGlobalState::on_vkDestroyPipelineLayout(android::base::BumpPool* pool,
-                                                     VkSnapshotApiCallInfo* snapshotInfo,
-                                                     VkDevice boxed_device,
-                                                     VkPipelineLayout pipelineLayout,
-                                                     const VkAllocationCallbacks* pAllocator) {
-    mImpl->on_vkDestroyPipelineLayout(pool, snapshotInfo, boxed_device, pipelineLayout, pAllocator);
 }
 
 VkResult VkDecoderGlobalState::on_vkCreateGraphicsPipelines(
@@ -10386,8 +10459,11 @@ void VkDecoderGlobalState::on_CheckOutOfMemory(VkResult result, uint32_t opCode,
 }
 
 VkResult VkDecoderGlobalState::waitForFence(VkFence boxed_fence, uint64_t timeout) {
-    VkFence fence = unbox_VkFence(boxed_fence);
-    return mImpl->waitForFence(fence, timeout);
+    return mImpl->waitForFence(boxed_fence, timeout);
+}
+
+VkResult VkDecoderGlobalState::getFenceStatus(VkFence boxed_fence) {
+    return mImpl->getFenceStatus(boxed_fence);
 }
 
 AsyncResult VkDecoderGlobalState::registerQsriCallback(VkImage image,
@@ -10442,6 +10518,223 @@ VkDecoderSnapshot* VkDecoderGlobalState::snapshot() { return mImpl->snapshot(); 
     }
 
 LIST_TRANSFORMED_TYPES(DEFINE_TRANSFORMED_TYPE_IMPL)
+
+#define DEFINE_BOXED_DISPATCHABLE_HANDLE_API_DEF(type)                                         \
+    type VkDecoderGlobalState::new_boxed_##type(type underlying, VulkanDispatch* dispatch,     \
+                                                bool ownDispatch) {                            \
+        return mImpl->new_boxed_##type(underlying, dispatch, ownDispatch);                     \
+    }                                                                                          \
+    void VkDecoderGlobalState::delete_##type(type boxed) { mImpl->delete_##type(boxed); }      \
+    type VkDecoderGlobalState::unbox_##type(type boxed) { return mImpl->unbox_##type(boxed); } \
+    type VkDecoderGlobalState::try_unbox_##type(type boxed) {                                  \
+        return mImpl->try_unbox_##type(boxed);                                                 \
+    }                                                                                          \
+    VulkanDispatch* VkDecoderGlobalState::dispatch_##type(type boxed) {                        \
+        return mImpl->dispatch_##type(boxed);                                                  \
+    }
+
+#define DEFINE_UNBOXED_TO_BOXED_DISPATCHABLE_HANDLE_API_DEF(type)                              \
+    type VkDecoderGlobalState::unboxed_to_boxed_##type(type unboxed) {                         \
+        return mImpl->unboxed_to_boxed_##type(unboxed);                                        \
+    }
+
+#define DEFINE_BOXED_NON_DISPATCHABLE_HANDLE_API_DEF(type)                                     \
+    type VkDecoderGlobalState::new_boxed_non_dispatchable_##type(type underlying) {            \
+        return mImpl->new_boxed_non_dispatchable_##type(underlying);                           \
+    }                                                                                          \
+    void VkDecoderGlobalState::delete_##type(type boxed) { mImpl->delete_##type(boxed); }      \
+    type VkDecoderGlobalState::unbox_##type(type boxed) { return mImpl->unbox_##type(boxed); } \
+    type VkDecoderGlobalState::try_unbox_##type(type boxed) {                                  \
+        return mImpl->try_unbox_##type(boxed);                                                 \
+    }
+
+GOLDFISH_VK_LIST_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_DISPATCHABLE_HANDLE_API_DEF)
+GOLDFISH_VK_LIST_NON_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_NON_DISPATCHABLE_HANDLE_API_DEF)
+
+// Custom unbox and non dispatchable handles should not use unboxed_to_boxed as there is no 1-1
+// mapping
+GOLDFISH_VK_LIST_DISPATCHABLE_REGULAR_UNBOX_HANDLE_TYPES(
+    DEFINE_UNBOXED_TO_BOXED_DISPATCHABLE_HANDLE_API_DEF)
+
+#define DEFINE_BOXED_DISPATCHABLE_HANDLE_GLOBAL_API_DEF(type)                                     \
+    type unbox_##type(type boxed) {                                                               \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) return VK_NULL_HANDLE;                                                          \
+        return (type)elt->underlying;                                                             \
+    }                                                                                             \
+    type try_unbox_##type(type boxed) {                                                           \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) {                                                                               \
+            WARN("%s: Failed to unbox %p", __func__, boxed);                                      \
+            return VK_NULL_HANDLE;                                                                \
+        }                                                                                         \
+        return (type)elt->underlying;                                                             \
+    }                                                                                             \
+    VulkanDispatch* dispatch_##type(type boxed) {                                                 \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) {                                                                               \
+            ERR("%s: Failed to unbox %p", __func__, boxed);                                       \
+            return nullptr;                                                                       \
+        }                                                                                         \
+        return elt->dispatch;                                                                     \
+    }                                                                                             \
+    void delete_##type(type boxed) {                                                              \
+        if (!boxed) return;                                                                       \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) return;                                                                         \
+        releaseOrderMaintInfo(elt->ordMaintInfo);                                                 \
+        if (elt->readStream) {                                                                    \
+            sReadStreamRegistry.push(elt->readStream);                                            \
+            elt->readStream = nullptr;                                                            \
+        }                                                                                         \
+        sBoxedHandleManager.remove((uint64_t)boxed);                                              \
+    }                                                                                             \
+    type unboxed_to_boxed_##type(type unboxed) {                                                  \
+        AutoLock lock(sBoxedHandleManager.lock);                                                  \
+        return (type)sBoxedHandleManager.getBoxedFromUnboxedLocked((uint64_t)(uintptr_t)unboxed); \
+    }
+
+#define DEFINE_BOXED_NON_DISPATCHABLE_HANDLE_GLOBAL_API_DEF(type)                                 \
+    type new_boxed_non_dispatchable_##type(type underlying) {                                     \
+        return VkDecoderGlobalState::get()->new_boxed_non_dispatchable_##type(underlying);        \
+    }                                                                                             \
+    void delete_##type(type boxed) {                                                              \
+        if (!boxed) return;                                                                       \
+        sBoxedHandleManager.remove((uint64_t)boxed);                                              \
+    }                                                                                             \
+    void delayed_delete_##type(type boxed, VkDevice device, std::function<void()> callback) {     \
+        sBoxedHandleManager.removeDelayed((uint64_t)boxed, device, callback);                     \
+    }                                                                                             \
+    type unbox_##type(type boxed) {                                                               \
+        if (!boxed) return boxed;                                                                 \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) {                                                                               \
+            GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))                                       \
+                << "Unbox " << boxed << " failed, not found.";                                    \
+            return VK_NULL_HANDLE;                                                                \
+        }                                                                                         \
+        return (type)elt->underlying;                                                             \
+    }                                                                                             \
+    type try_unbox_##type(type boxed) {                                                           \
+        if (!boxed) return boxed;                                                                 \
+        auto elt = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);                           \
+        if (!elt) {                                                                               \
+            WARN("%s: Failed to unbox %p", __func__, boxed);                                      \
+            return VK_NULL_HANDLE;                                                                \
+        }                                                                                         \
+        return (type)elt->underlying;                                                             \
+    }                                                                                             \
+    type unboxed_to_boxed_non_dispatchable_##type(type unboxed) {                                 \
+        if (!unboxed) {                                                                           \
+            return nullptr;                                                                       \
+        }                                                                                         \
+        AutoLock lock(sBoxedHandleManager.lock);                                                  \
+        return (type)sBoxedHandleManager.getBoxedFromUnboxedLocked((uint64_t)(uintptr_t)unboxed); \
+    }
+
+GOLDFISH_VK_LIST_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_DISPATCHABLE_HANDLE_GLOBAL_API_DEF)
+GOLDFISH_VK_LIST_NON_DISPATCHABLE_HANDLE_TYPES(DEFINE_BOXED_NON_DISPATCHABLE_HANDLE_GLOBAL_API_DEF)
+
+void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::setup(android::base::BumpPool* pool,
+                                                           uint64_t** bufPtr) {
+    mPool = pool;
+    mPreserveBufPtr = bufPtr;
+}
+
+void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::allocPreserve(size_t count) {
+    *mPreserveBufPtr = (uint64_t*)mPool->alloc(count * sizeof(uint64_t));
+}
+
+#define BOXED_DISPATCHABLE_HANDLE_UNWRAP_AND_DELETE_PRESERVE_BOXED_IMPL(type_name)        \
+    void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::mapHandles_##type_name(          \
+        type_name* handles, size_t count) {                                               \
+        allocPreserve(count);                                                             \
+        for (size_t i = 0; i < count; ++i) {                                              \
+            (*mPreserveBufPtr)[i] = (uint64_t)(handles[i]);                               \
+            if (handles[i]) {                                                             \
+                handles[i] = VkDecoderGlobalState::get()->unbox_##type_name(handles[i]);  \
+            } else {                                                                      \
+                handles[i] = (type_name) nullptr;                                         \
+            };                                                                            \
+        }                                                                                 \
+    }                                                                                     \
+    void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::mapHandles_##type_name##_u64(    \
+        const type_name* handles, uint64_t* handle_u64s, size_t count) {                  \
+        allocPreserve(count);                                                             \
+        for (size_t i = 0; i < count; ++i) {                                              \
+            (*mPreserveBufPtr)[i] = (uint64_t)(handle_u64s[i]);                           \
+            if (handles[i]) {                                                             \
+                handle_u64s[i] =                                                          \
+                    (uint64_t)VkDecoderGlobalState::get()->unbox_##type_name(handles[i]); \
+            } else {                                                                      \
+                handle_u64s[i] = 0;                                                       \
+            }                                                                             \
+        }                                                                                 \
+    }                                                                                     \
+    void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::mapHandles_u64_##type_name(      \
+        const uint64_t* handle_u64s, type_name* handles, size_t count) {                  \
+        allocPreserve(count);                                                             \
+        for (size_t i = 0; i < count; ++i) {                                              \
+            (*mPreserveBufPtr)[i] = (uint64_t)(handle_u64s[i]);                           \
+            if (handle_u64s[i]) {                                                         \
+                handles[i] = VkDecoderGlobalState::get()->unbox_##type_name(              \
+                    (type_name)(uintptr_t)handle_u64s[i]);                                \
+            } else {                                                                      \
+                handles[i] = (type_name) nullptr;                                         \
+            }                                                                             \
+        }                                                                                 \
+    }
+
+#define BOXED_NON_DISPATCHABLE_HANDLE_UNWRAP_AND_DELETE_PRESERVE_BOXED_IMPL(type_name)    \
+    void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::mapHandles_##type_name(          \
+        type_name* handles, size_t count) {                                               \
+        allocPreserve(count);                                                             \
+        for (size_t i = 0; i < count; ++i) {                                              \
+            (*mPreserveBufPtr)[i] = (uint64_t)(handles[i]);                               \
+            if (handles[i]) {                                                             \
+                auto boxed = handles[i];                                                  \
+                handles[i] = VkDecoderGlobalState::get()->unbox_##type_name(handles[i]);  \
+                delete_##type_name(boxed);                                                \
+            } else {                                                                      \
+                handles[i] = (type_name) nullptr;                                         \
+            };                                                                            \
+        }                                                                                 \
+    }                                                                                     \
+    void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::mapHandles_##type_name##_u64(    \
+        const type_name* handles, uint64_t* handle_u64s, size_t count) {                  \
+        allocPreserve(count);                                                             \
+        for (size_t i = 0; i < count; ++i) {                                              \
+            (*mPreserveBufPtr)[i] = (uint64_t)(handle_u64s[i]);                           \
+            if (handles[i]) {                                                             \
+                auto boxed = handles[i];                                                  \
+                handle_u64s[i] =                                                          \
+                    (uint64_t)VkDecoderGlobalState::get()->unbox_##type_name(handles[i]); \
+                delete_##type_name(boxed);                                                \
+            } else {                                                                      \
+                handle_u64s[i] = 0;                                                       \
+            }                                                                             \
+        }                                                                                 \
+    }                                                                                     \
+    void BoxedHandleUnwrapAndDeletePreserveBoxedMapping::mapHandles_u64_##type_name(      \
+        const uint64_t* handle_u64s, type_name* handles, size_t count) {                  \
+        allocPreserve(count);                                                             \
+        for (size_t i = 0; i < count; ++i) {                                              \
+            (*mPreserveBufPtr)[i] = (uint64_t)(handle_u64s[i]);                           \
+            if (handle_u64s[i]) {                                                         \
+                auto boxed = (type_name)(uintptr_t)handle_u64s[i];                        \
+                handles[i] = VkDecoderGlobalState::get()->unbox_##type_name(              \
+                    (type_name)(uintptr_t)handle_u64s[i]);                                \
+                delete_##type_name(boxed);                                                \
+            } else {                                                                      \
+                handles[i] = (type_name) nullptr;                                         \
+            }                                                                             \
+        }                                                                                 \
+    }
+
+GOLDFISH_VK_LIST_DISPATCHABLE_HANDLE_TYPES(
+    BOXED_DISPATCHABLE_HANDLE_UNWRAP_AND_DELETE_PRESERVE_BOXED_IMPL)
+GOLDFISH_VK_LIST_NON_DISPATCHABLE_HANDLE_TYPES(
+    BOXED_NON_DISPATCHABLE_HANDLE_UNWRAP_AND_DELETE_PRESERVE_BOXED_IMPL)
 
 }  // namespace vk
 }  // namespace gfxstream

@@ -168,15 +168,7 @@ void stream_renderer_log(uint32_t type, const char* file, int line, const char* 
         globalDebugCallback(globalUserData, &debug);
     } else {
         // Cannot use logging routines, fallback to stderr
-        const char* logLevel = "error";
-        if (type == STREAM_RENDERER_DEBUG_WARN) {
-            logLevel = "warning";
-        } else if (type == STREAM_RENDERER_DEBUG_INFO) {
-            logLevel = "info";
-        } else if (type == STREAM_RENDERER_DEBUG_DEBUG) {
-            logLevel = "debug";
-        }
-        fprintf(stderr, "stream_renderer_log [%s]: %s\n", logLevel, printbuf);
+        fprintf(stderr, "stream_renderer_log error: %s\n", printbuf);
     }
 }
 
@@ -186,15 +178,6 @@ VG_EXPORT int stream_renderer_resource_create(struct stream_renderer_resource_cr
                           "stream_renderer_resource_create()");
 
     return sFrontend()->createResource(args, iov, num_iovs);
-}
-
-VG_EXPORT int stream_renderer_import_resource(
-    uint32_t res_handle, const struct stream_renderer_handle* import_handle,
-    const struct stream_renderer_import_data* import_data) {
-    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
-                          "stream_renderer_import_resource()");
-
-    return sFrontend()->importResource(res_handle, import_handle, import_data);
 }
 
 VG_EXPORT void stream_renderer_resource_unref(uint32_t res_handle) {
@@ -370,6 +353,14 @@ VG_EXPORT int stream_renderer_export_fence(uint64_t fence_id,
     return sFrontend()->exportFence(fence_id, handle);
 }
 
+VG_EXPORT int stream_renderer_platform_import_resource(int res_handle, int res_info,
+                                                       void* resource) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_platform_import_resource()");
+
+    return sFrontend()->platformImportResource(res_handle, res_info, resource);
+}
+
 VG_EXPORT void* stream_renderer_platform_create_shared_egl_context() {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
                           "stream_renderer_platform_create_shared_egl_context()");
@@ -382,6 +373,13 @@ VG_EXPORT int stream_renderer_platform_destroy_shared_egl_context(void* context)
                           "stream_renderer_platform_destroy_shared_egl_context()");
 
     return sFrontend()->platformDestroySharedEglContext(context);
+}
+
+VG_EXPORT int stream_renderer_wait_sync_resource(uint32_t res_handle) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_wait_sync_resource()");
+
+    return sFrontend()->waitSyncResource(res_handle);
 }
 
 VG_EXPORT int stream_renderer_resource_map_info(uint32_t res_handle, uint32_t* map_info) {
@@ -575,6 +573,8 @@ static int stream_renderer_opengles_init(uint32_t display_width, uint32_t displa
 
     android::featurecontrol::productFeatureOverride();
 
+    gfxstream::vk::vkDispatch(false /* don't use test ICD */);
+
     auto androidHw = aemu_get_android_hw();
 
     androidHw->hw_gltransport_asg_writeBufferSize = 1048576;
@@ -583,10 +583,9 @@ static int stream_renderer_opengles_init(uint32_t display_width, uint32_t displa
     androidHw->hw_gltransport_drawFlushInterval = 10000;
 
     EmuglConfig config;
+
     // Make all the console agents available.
-#ifndef GFXSTREAM_MESON_BUILD
     android::emulation::injectGraphicsAgents(android::emulation::GfxStreamGraphicsAgentFactory());
-#endif
 
     emuglConfig_init(&config, true /* gpu enabled */, "auto",
                      enable_egl2egl ? "swiftshader_indirect" : "host", 64, /* bitness */
@@ -596,8 +595,6 @@ static int stream_renderer_opengles_init(uint32_t display_width, uint32_t displa
                      WINSYS_GLESBACKEND_PREFERENCE_AUTO, true /* force host gpu vulkan */);
 
     emuglConfig_setupEnv(&config);
-
-    gfxstream::vk::vkDispatch(false /* don't use test ICD */);
 
     android_prepareOpenglesEmulation();
 
@@ -980,7 +977,7 @@ VG_EXPORT int stream_renderer_init(struct stream_renderer_param* stream_renderer
     if (!skip_opengles) {
         // aemu currently does its own opengles initialization in
         // qemu/android/android-emu/android/opengles.cpp.
-        ret =
+        int ret =
             stream_renderer_opengles_init(display_width, display_height, renderer_flags, features);
         if (ret) {
             return ret;

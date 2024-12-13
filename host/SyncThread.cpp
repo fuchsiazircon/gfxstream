@@ -49,16 +49,16 @@ using gl::EmulatedEglFenceSync;
 
 #if DEBUG
 
-static uint64_t curr_ns() {
-    auto now = std::chrono::system_clock::now();
-    auto now_ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(now);
-    return now_ns.time_since_epoch().count();
+static uint64_t curr_ms() {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_usec / 1000 + tv.tv_sec * 1000;
 }
 
-#define DPRINT(fmt, ...)                                                   \
-    do {                                                                   \
-        INFO("@ time=%llu, %s: " fmt, curr_ns(), __func__, ##__VA_ARGS__); \
-    } while (0)
+#define DPRINT(fmt, ...) do { \
+    if (!VERBOSE_CHECK(syncthreads)) VERBOSE_ENABLE(syncthreads); \
+    VERBOSE_TID_FUNCTION_DPRINT(syncthreads, "@ time=%llu: " fmt, curr_ms(), ##__VA_ARGS__); \
+} while(0)
 
 #else
 
@@ -156,14 +156,10 @@ void SyncThread::triggerWaitWithCompletionCallback(EmulatedEglFenceSync* fenceSy
 }
 
 void SyncThread::initSyncEGLContext() {
-    // b/383543476: force sequential init to work around a deadlock that is
-    // believed to be a driver issue.
-    std::mutex initMutex;
-    mWorkerThreadPool.broadcast([&, this] {
+    mWorkerThreadPool.broadcast([this] {
         return Command{
-            .mTask = std::packaged_task<int(WorkerId)>([&, this](WorkerId workerId) {
+            .mTask = std::packaged_task<int(WorkerId)>([this](WorkerId workerId) {
                 DPRINT("for worker id: %d", workerId);
-                std::lock_guard<std::mutex> initLock(initMutex);
                 // We shouldn't initialize EGL context, when SyncThread is initialized
                 // without GL enabled.
                 SYNC_THREAD_CHECK(mHasGl);

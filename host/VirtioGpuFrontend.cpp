@@ -125,7 +125,21 @@ int VirtioGpuFrontend::init(void* cookie, gfxstream::host::FeatureSet features,
         stream_renderer_error("Could not get address space device control ops!");
         return -EINVAL;
     }
-    mVirtioGpuTimelines = VirtioGpuTimelines::create(getFenceCompletionCallback());
+
+    // Forwards fence completions from VirtioGpuTimelines to the client (VMM).
+    auto fenceCompletionCallback = [this](const VirtioGpuTimelines::Ring& ring,
+                                          VirtioGpuTimelines::FenceId fenceId) {
+        struct stream_renderer_fence fence = {0};
+        fence.fence_id = fenceId;
+        fence.flags = STREAM_RENDERER_FLAG_FENCE;
+        if (const auto* contextSpecificRing = std::get_if<VirtioGpuRingContextSpecific>(&ring)) {
+            fence.flags |= STREAM_RENDERER_FLAG_FENCE_RING_IDX;
+            fence.ctx_id = contextSpecificRing->mCtxId;
+            fence.ring_idx = contextSpecificRing->mRingIdx;
+        }
+        mFenceCallback(mCookie, &fence);
+    };
+    mVirtioGpuTimelines = VirtioGpuTimelines::create(std::move(fenceCompletionCallback));
 
 #if !defined(_WIN32)
     mPageSize = getpagesize();
@@ -181,21 +195,6 @@ int VirtioGpuFrontend::createContext(VirtioGpuCtxId contextId, uint32_t nlen, co
     }
     mContexts[contextId] = std::move(*contextOpt);
     return 0;
-}
-
-VirtioGpuTimelines::FenceCompletionCallback VirtioGpuFrontend::getFenceCompletionCallback() {
-    // Forwards fence completions from VirtioGpuTimelines to the client (VMM).
-    return [this](const VirtioGpuTimelines::Ring& ring, VirtioGpuTimelines::FenceId fenceId) {
-        struct stream_renderer_fence fence = {0};
-        fence.fence_id = fenceId;
-        fence.flags = STREAM_RENDERER_FLAG_FENCE;
-        if (const auto* contextSpecificRing = std::get_if<VirtioGpuRingContextSpecific>(&ring)) {
-            fence.flags |= STREAM_RENDERER_FLAG_FENCE_RING_IDX;
-            fence.ctx_id = contextSpecificRing->mCtxId;
-            fence.ring_idx = contextSpecificRing->mRingIdx;
-        }
-        mFenceCallback(mCookie, &fence);
-    };
 }
 
 int VirtioGpuFrontend::destroyContext(VirtioGpuCtxId contextId) {
@@ -461,35 +460,6 @@ int VirtioGpuFrontend::createResource(struct stream_renderer_resource_create_arg
     return 0;
 }
 
-int VirtioGpuFrontend::importResource(uint32_t res_handle,
-                                      const struct stream_renderer_handle* import_handle,
-                                      const struct stream_renderer_import_data* import_data) {
-    if (!import_handle) {
-        stream_renderer_error(
-            "import_handle was not provided in call to importResource for handle: %d", res_handle);
-        return -EINVAL;
-    } else if (import_data && (import_data->flags & STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS)) {
-        auto resourceIt = mResources.find(res_handle);
-        if (resourceIt == mResources.end()) {
-            stream_renderer_error(
-                "import_data::flags specified STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS, but "
-                "internal resource does not already exist",
-                res_handle);
-            return -EINVAL;
-        }
-        return resourceIt->second.ImportHandle(import_handle, import_data);
-    } else {
-        auto resourceOpt = VirtioGpuResource::Create(res_handle, import_handle, import_data);
-        if (!resourceOpt) {
-            stream_renderer_error("Failed to create resource %u, with import_handle/import_data",
-                                  res_handle);
-            return -EINVAL;
-        }
-        mResources[res_handle] = std::move(*resourceOpt);
-        return 0;
-    }
-}
-
 void VirtioGpuFrontend::unrefResource(uint32_t resourceId) {
     stream_renderer_debug("resource: %u", resourceId);
 
@@ -611,11 +581,10 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
             capset->ringSize = 12288;
             capset->bufferSize = 1048576;
 
-            auto* fb = gfxstream::FrameBuffer::getFB();
-            if (fb->hasEmulationVk()) {
-                const auto info = fb->getEmulationVk().getRepresentativeColorBufferMemoryTypeInfo();
-                capset->colorBufferMemoryIndex = info.guestMemoryTypeIndex;
-                capset->deferredMapping = 1;
+            auto vk_emu = gfxstream::vk::getGlobalVkEmulation();
+            if (vk_emu && vk_emu->live && vk_emu->representativeColorBufferMemoryTypeInfo) {
+                capset->colorBufferMemoryIndex =
+                    vk_emu->representativeColorBufferMemoryTypeInfo->guestMemoryTypeIndex;
             }
 
             if (mFeatures.VulkanBatchedDescriptorSetUpdate.enabled) {
@@ -623,6 +592,9 @@ void VirtioGpuFrontend::fillCaps(uint32_t set, void* caps) {
             }
             capset->noRenderControlEnc = 1;
             capset->blobAlignment = mPageSize;
+            if (vk_emu && vk_emu->live) {
+                capset->deferredMapping = 1;
+            }
 
 #if GFXSTREAM_UNSTABLE_VULKAN_DMABUF_WINSYS
             capset->alwaysBlob = 1;
@@ -853,6 +825,14 @@ int VirtioGpuFrontend::resourceUnmap(uint32_t resourceId) {
     return 0;
 }
 
+int VirtioGpuFrontend::platformImportResource(int res_handle, int res_info, void* resource) {
+    auto it = mResources.find(res_handle);
+    if (it == mResources.end()) return -EINVAL;
+    bool success =
+        gfxstream::FrameBuffer::getFB()->platformImportResource(res_handle, res_info, resource);
+    return success ? 0 : -1;
+}
+
 void* VirtioGpuFrontend::platformCreateSharedEglContext() {
     void* ptr = nullptr;
 #if GFXSTREAM_ENABLE_HOST_GLES
@@ -867,6 +847,16 @@ int VirtioGpuFrontend::platformDestroySharedEglContext(void* context) {
     success = gfxstream::FrameBuffer::getFB()->platformDestroySharedEglContext(context);
 #endif
     return success ? 0 : -1;
+}
+
+int VirtioGpuFrontend::waitSyncResource(uint32_t res_handle) {
+    auto resourceIt = mResources.find(res_handle);
+    if (resourceIt == mResources.end()) {
+        stream_renderer_error("waitSyncResource could not find resource: %d", res_handle);
+        return -EINVAL;
+    }
+    auto& resource = resourceIt->second;
+    return resource.WaitSyncResource();
 }
 
 int VirtioGpuFrontend::resourceMapInfo(uint32_t resourceId, uint32_t* map_info) {
@@ -1015,15 +1005,6 @@ int VirtioGpuFrontend::snapshotFrontend(const char* directory) {
         (*snapshot.mutable_resources())[resourceId] = std::move(*resourceSnapshotOpt);
     }
 
-    if (mVirtioGpuTimelines) {
-        auto timelinesSnapshotOpt = mVirtioGpuTimelines->Snapshot();
-        if (!timelinesSnapshotOpt) {
-            stream_renderer_error("Failed to snapshot timelines.");
-            return -1;
-        }
-        snapshot.mutable_timelines()->Swap(&*timelinesSnapshotOpt);
-    }
-
     const std::filesystem::path snapshotDirectory = std::string(directory);
     const std::filesystem::path snapshotPath = snapshotDirectory / kSnapshotBasenameFrontend;
     int snapshotFd = open(snapshotPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0660);
@@ -1139,14 +1120,6 @@ int VirtioGpuFrontend::restoreFrontend(const char* directory) {
         }
         mResources.emplace(resourceId, std::move(*resourceOpt));
     }
-
-    mVirtioGpuTimelines =
-        VirtioGpuTimelines::Restore(getFenceCompletionCallback(), snapshot.timelines());
-    if (!mVirtioGpuTimelines) {
-        stream_renderer_error("Failed to restore timelines.");
-        return -1;
-    }
-
     return 0;
 }
 
@@ -1227,7 +1200,9 @@ int VirtioGpuFrontend::restore(const char* directory) {
         return ret;
     }
 
-    android_getOpenglesRenderer()->resumeAll();
+    // In end2end tests, we don't really do snapshot save for render threads.
+    // We will need to resume all render threads without waiting for snapshot.
+    android_getOpenglesRenderer()->resumeAll(false);
 
     stream_renderer_debug("directory:%s - done!", directory);
     return 0;

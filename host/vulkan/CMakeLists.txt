@@ -26,10 +26,8 @@ add_library(gfxstream-vulkan-server
             VkDecoderSnapshot.cpp
             VkDecoderSnapshotUtils.cpp
             VkEmulatedPhysicalDeviceMemory.cpp
-            VkEmulatedPhysicalDeviceQueue.cpp
             VkFormatUtils.cpp
             VkReconstruction.cpp
-            VulkanBoxedHandles.cpp
             VulkanDispatch.cpp
             VulkanHandleMapping.cpp
             VulkanStream.cpp

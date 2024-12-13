@@ -59,7 +59,6 @@
 #include "host-common/logging.h"
 #include "host-common/misc.h"
 #include "host-common/opengl/misc.h"
-#include "host-common/emugl_vm_operations.h"
 #include "host-common/vm_operations.h"
 #include "render-utils/MediaNative.h"
 #include "vulkan/DisplayVk.h"
@@ -104,8 +103,8 @@ using gl::YUVConverter;
 using gl::YUVPlane;
 #endif
 
-using vk::AstcEmulationMode;
-using vk::VkEmulation;
+using gfxstream::vk::AstcEmulationMode;
+using gfxstream::vk::VkEmulationFeatures;
 
 // static std::string getTimeStampString() {
 //     const time_t timestamp = android::base::getUnixTimeUs();
@@ -171,7 +170,7 @@ struct InitializedGlobals {
 };
 
 bool postOnlyOnMainThread() {
-#if defined(__APPLE__) && !defined(QEMU_NEXT)
+#ifdef __APPLE__
     return true;
 #else
     return false;
@@ -315,6 +314,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     // used by underlying EGL driver might become invalid,
     // preventing new contexts from being created that share
     // against those contexts.
+    vk::VkEmulation* vkEmu = nullptr;
     vk::VulkanDispatch* vkDispatch = nullptr;
     if (fb->m_features.Vulkan.enabled) {
         vkDispatch = vk::vkDispatch(false /* not for testing */);
@@ -350,31 +350,21 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
                         description);
                     return future;
                 },
-#ifdef CONFIG_AEMU
-            .registerVulkanInstance =
-                [fb = fb.get()](uint64_t id, const char* appName) {
-                    fb->registerVulkanInstance(id, appName);
-                },
-            .unregisterVulkanInstance =
-                [fb = fb.get()](uint64_t id) { fb->unregisterVulkanInstance(id); },
-#endif
         };
-        fb->m_emulationVk = vk::VkEmulation::create(vkDispatch, callbacks, fb->m_features);
-        if (!fb->m_emulationVk) {
+        vkEmu = vk::createGlobalVkEmulation(vkDispatch, callbacks, fb->m_features);
+        if (!vkEmu) {
             ERR("Failed to initialize global Vulkan emulation. Disable the Vulkan support.");
         }
-
-        vk::VkDecoderGlobalState::initialize(fb->m_emulationVk.get());
+        fb->m_emulationVk = vkEmu;
     }
-    if (fb->m_emulationVk) {
+    if (vkEmu) {
         fb->m_vulkanEnabled = true;
         if (fb->m_features.VulkanNativeSwapchain.enabled) {
-            fb->m_vkInstance = fb->m_emulationVk->getInstance();
+            fb->m_vkInstance = vkEmu->instance;
         }
-
-        auto vulkanUuidOpt = fb->m_emulationVk->getDeviceUuid();
-        if (vulkanUuidOpt) {
-            fb->m_vulkanUUID = *vulkanUuidOpt;
+        if (vkEmu->instanceSupportsPhysicalDeviceIDProperties) {
+            INFO("Supports id properties, got a vulkan device UUID");
+            memcpy(fb->m_vulkanUUID.data(), vkEmu->deviceInfo.idProps.deviceUUID, VK_UUID_SIZE);
         } else {
             WARN("Doesn't support id properties, no vulkan device UUID");
         }
@@ -394,39 +384,64 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     fb->m_useVulkanComposition = fb->m_features.GuestVulkanOnly.enabled ||
                                  fb->m_features.VulkanNativeSwapchain.enabled;
 
-    vk::VkEmulation::Features vkEmulationFeatures = {
-        .glInteropSupported = false,  // Set later.
-        .deferredCommands =
-            android::base::getEnvironmentVariable("ANDROID_EMU_VK_DISABLE_DEFERRED_COMMANDS")
-                .empty(),
-        .createResourceWithRequirements =
-            android::base::getEnvironmentVariable(
-                "ANDROID_EMU_VK_DISABLE_USE_CREATE_RESOURCES_WITH_REQUIREMENTS")
-                .empty(),
-        .useVulkanComposition = fb->m_useVulkanComposition,
-        .useVulkanNativeSwapchain = fb->m_features.VulkanNativeSwapchain.enabled,
-        .guestRenderDoc = std::move(renderDocMultipleVkInstances),
-        .astcLdrEmulationMode = AstcEmulationMode::Gpu,
-        .enableEtc2Emulation = true,
-        .enableYcbcrEmulation = false,
-        .guestVulkanOnly = fb->m_features.GuestVulkanOnly.enabled,
-        .useDedicatedAllocations = false,  // Set later.
-    };
+    std::unique_ptr<VkEmulationFeatures> vkEmulationFeatures =
+        std::make_unique<VkEmulationFeatures>(VkEmulationFeatures{
+            .glInteropSupported = false,  // Set later.
+            .deferredCommands = fb->m_features.VulkanQueueSubmitWithCommands.enabled,
+            .createResourceWithRequirements =
+                android::base::getEnvironmentVariable(
+                    "ANDROID_EMU_VK_DISABLE_USE_CREATE_RESOURCES_WITH_REQUIREMENTS")
+                    .empty(),
+            .useVulkanComposition = fb->m_useVulkanComposition,
+            .useVulkanNativeSwapchain = fb->m_features.VulkanNativeSwapchain.enabled,
+            .guestRenderDoc = std::move(renderDocMultipleVkInstances),
+            .astcLdrEmulationMode = AstcEmulationMode::Gpu,
+            .enableEtc2Emulation = true,
+            .enableYcbcrEmulation = false,
+            .guestVulkanOnly = fb->m_features.GuestVulkanOnly.enabled,
+            .useDedicatedAllocations = false,  // Set later.
+        });
 
     //
     // Cache the GL strings so we don't have to think about threading or
     // current-context when asked for them.
     //
-    bool useVulkanGraphicsDiagInfo = fb->m_emulationVk &&
-                                     fb->m_features.VulkanNativeSwapchain.enabled &&
-                                     fb->m_features.GuestVulkanOnly.enabled;
+    bool useVulkanGraphicsDiagInfo =
+        vkEmu && fb->m_features.VulkanNativeSwapchain.enabled && fb->m_features.GuestVulkanOnly.enabled;
 
     if (useVulkanGraphicsDiagInfo) {
-        fb->m_graphicsAdapterVendor = fb->m_emulationVk->getGpuVendor();
-        fb->m_graphicsAdapterName = fb->m_emulationVk->getGpuName();
-        fb->m_graphicsApiVersion = fb->m_emulationVk->getGpuVersionString();
-        fb->m_graphicsApiExtensions = fb->m_emulationVk->getInstanceExtensionsString();
-        fb->m_graphicsDeviceExtensions = fb->m_emulationVk->getDeviceExtensionsString();
+        fb->m_graphicsAdapterVendor = vkEmu->deviceInfo.driverVendor;
+        fb->m_graphicsAdapterName = vkEmu->deviceInfo.physdevProps.deviceName;
+
+        uint32_t vkVersion = vkEmu->vulkanInstanceVersion;
+
+        std::stringstream versionStringBuilder;
+        versionStringBuilder << "Vulkan " << VK_API_VERSION_MAJOR(vkVersion) << "."
+                             << VK_API_VERSION_MINOR(vkVersion) << "."
+                             << VK_API_VERSION_PATCH(vkVersion) << " "
+                             << vkEmu->deviceInfo.driverVendor << " "
+                             << vkEmu->deviceInfo.driverVersion;
+        fb->m_graphicsApiVersion = versionStringBuilder.str();
+
+        std::stringstream instanceExtensionsStringBuilder;
+        for (auto& ext : vkEmu->instanceExtensions) {
+            if (instanceExtensionsStringBuilder.tellp() != 0) {
+                instanceExtensionsStringBuilder << " ";
+            }
+            instanceExtensionsStringBuilder << ext.extensionName;
+        }
+
+        fb->m_graphicsApiExtensions = instanceExtensionsStringBuilder.str();
+
+        std::stringstream deviceExtensionsStringBuilder;
+        for (auto& ext : vkEmu->deviceInfo.extensions) {
+            if (deviceExtensionsStringBuilder.tellp() != 0) {
+                deviceExtensionsStringBuilder << " ";
+            }
+            deviceExtensionsStringBuilder << ext.extensionName;
+        }
+
+        fb->m_graphicsDeviceExtensions = deviceExtensionsStringBuilder.str();
     } else if (fb->m_emulationGl) {
 #if GFXSTREAM_ENABLE_HOST_GLES
         fb->m_graphicsAdapterVendor = fb->m_emulationGl->getGlesVendor();
@@ -452,7 +467,7 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     bool vulkanInteropSupported = true;
     // First, if the VkEmulation instance doesn't support ext memory capabilities,
     // it won't support uuids.
-    if (!fb->m_emulationVk || !fb->m_emulationVk->supportsPhysicalDeviceIDProperties()) {
+    if (!vkEmu || !vkEmu->instanceSupportsPhysicalDeviceIDProperties) {
         vulkanInteropSupported = false;
     }
     if (!fb->m_emulationGl) {
@@ -469,10 +484,9 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
 #endif
     }
     // TODO: 0-copy gl interop on swiftshader vk
-    if (android::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD") == "lavapipe"
-            || android::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD") == "swiftshader") {
+    if (android::base::getEnvironmentVariable("ANDROID_EMU_VK_ICD") == "swiftshader") {
         vulkanInteropSupported = false;
-        GL_LOG("vk icd software rendering, disable interop");
+        GL_LOG("vk icd swiftshader, disable interop");
     }
 
     fb->m_vulkanInteropSupported = vulkanInteropSupported;
@@ -482,29 +496,27 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet 
     if (vulkanInteropSupported && fb->m_emulationGl && fb->m_emulationGl->isMesa()) {
         // Mesa currently expects dedicated allocations for external memory sharing
         // between GL and VK. See b/265186355.
-        vkEmulationFeatures.useDedicatedAllocations = true;
+        vkEmulationFeatures->useDedicatedAllocations = true;
     }
 #endif
 
     GL_LOG("glvk interop final: %d", fb->m_vulkanInteropSupported);
-    vkEmulationFeatures.glInteropSupported = fb->m_vulkanInteropSupported;
+    vkEmulationFeatures->glInteropSupported = fb->m_vulkanInteropSupported;
     if (fb->m_features.Vulkan.enabled) {
-        fb->m_emulationVk->initFeatures(std::move(vkEmulationFeatures));
-
-        auto* display = fb->m_emulationVk->getDisplay();
-        if (display) {
-            fb->m_displayVk = display;
+        vk::initVkEmulationFeatures(std::move(vkEmulationFeatures));
+        if (vkEmu && vkEmu->displayVk) {
+            fb->m_displayVk = vkEmu->displayVk.get();
             fb->m_displaySurfaceUsers.push_back(fb->m_displayVk);
         }
     }
 
     if (fb->m_useVulkanComposition) {
-        fb->m_compositor = fb->m_emulationVk->getCompositor();
-        if (!fb->m_compositor) {
+        if (!vkEmu->compositorVk) {
             ERR("Failed to get CompositorVk from VkEmulation.");
             return false;
         }
         GL_LOG("Performing composition using CompositorVk.");
+        fb->m_compositor = vkEmu->compositorVk.get();
     } else {
         GL_LOG("Performing composition using CompositorGl.");
 #if GFXSTREAM_ENABLE_HOST_GLES
@@ -662,12 +674,7 @@ FrameBuffer::~FrameBuffer() {
     }
 #endif
 
-    if (m_emulationGl) {
-        m_emulationGl.reset();
-    }
-    if (m_emulationVk) {
-        m_emulationVk.reset();
-    }
+    vk::teardownGlobalVkEmulation();
 
     sInitialized.store(false, std::memory_order_relaxed);
 }
@@ -976,9 +983,11 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window,
         if (m_subWin) {
             m_nativeWindow = p_window;
 
+
+
             if (m_displayVk) {
-                m_displaySurface = m_emulationVk->createDisplaySurface(
-                    m_subWin, m_windowWidth * dpr, m_windowHeight * dpr);
+                m_displaySurface =
+                    vk::createDisplaySurface(m_subWin, m_windowWidth * dpr, m_windowHeight * dpr);
             } else if (m_emulationGl) {
 #if GFXSTREAM_ENABLE_HOST_GLES
                 m_displaySurface = m_emulationGl->createWindowSurface(m_windowWidth * dpr,
@@ -1043,8 +1052,7 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window,
             m_windowHeight = wh;
 
             {
-                auto moveWatchdog =
-                    WATCHDOG_BUILDER(m_healthMonitor.get(), "Moving subwindow").build();
+                auto watchdog = WATCHDOG_BUILDER(m_healthMonitor.get(), "Moving subwindow").build();
                 success = moveSubWindow(m_nativeWindow, m_subWin, m_x, m_y, m_windowWidth,
                                         m_windowHeight, dpr);
             }
@@ -1074,9 +1082,9 @@ bool FrameBuffer::setupSubWindow(FBNativeWindowType p_window,
                     postImpl(m_lastPostedColorBuffer,
                         [](std::shared_future<void> waitForGpu) {}, false);
                 } else {
-                    Post clearCmd;
-                    clearCmd.cmd = PostCmd::Clear;
-                    sendPostWorkerCmd(std::move(clearCmd));
+                    Post postCmd;
+                    postCmd.cmd = PostCmd::Clear;
+                    sendPostWorkerCmd(std::move(postCmd));
                 }
             }
             m_windowContentFullWidth = fbw;
@@ -1156,7 +1164,7 @@ bool FrameBuffer::isFormatSupported(GLenum format) {
         supported &= m_emulationGl->isFormatSupported(format);
     }
     if (m_emulationVk) {
-        supported &= m_emulationVk->isFormatSupported(format);
+        supported &= vk::isFormatSupported(format);
     }
     return supported;
 }
@@ -1170,14 +1178,13 @@ HandleType FrameBuffer::createColorBuffer(int p_width,
     sweepColorBuffersLocked();
     AutoLock colorBufferMapLock(m_colorBufferMapLock);
 
-    return createColorBufferWithResourceHandleLocked(p_width, p_height, p_internalFormat,
-                                                     p_frameworkFormat, genHandle_locked());
+    return createColorBufferWithHandleLocked(p_width, p_height, p_internalFormat, p_frameworkFormat,
+                                             genHandle_locked());
 }
 
-void FrameBuffer::createColorBufferWithResourceHandle(int p_width, int p_height,
-                                                      GLenum p_internalFormat,
-                                                      FrameworkFormat p_frameworkFormat,
-                                                      HandleType handle, bool p_linear) {
+void FrameBuffer::createColorBufferWithHandle(int p_width, int p_height, GLenum p_internalFormat,
+                                              FrameworkFormat p_frameworkFormat, HandleType handle,
+                                              bool p_linear) {
     {
         AutoLock mutex(m_lock);
         sweepColorBuffersLocked();
@@ -1192,19 +1199,18 @@ void FrameBuffer::createColorBufferWithResourceHandle(int p_width, int p_height,
             GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER));
         }
 
-        createColorBufferWithResourceHandleLocked(p_width, p_height, p_internalFormat,
-                                                  p_frameworkFormat, handle, p_linear);
+        createColorBufferWithHandleLocked(p_width, p_height, p_internalFormat, p_frameworkFormat,
+                                          handle, p_linear);
     }
 }
 
-HandleType FrameBuffer::createColorBufferWithResourceHandleLocked(int p_width, int p_height,
-                                                                  GLenum p_internalFormat,
-                                                                  FrameworkFormat p_frameworkFormat,
-                                                                  HandleType handle,
-                                                                  bool p_linear) {
-    ColorBufferPtr cb = ColorBuffer::create(m_emulationGl.get(), m_emulationVk.get(), p_width,
-                                            p_height, p_internalFormat, p_frameworkFormat, handle,
-                                            nullptr /*stream*/, p_linear);
+HandleType FrameBuffer::createColorBufferWithHandleLocked(int p_width, int p_height,
+                                                          GLenum p_internalFormat,
+                                                          FrameworkFormat p_frameworkFormat,
+                                                          HandleType handle, bool p_linear) {
+    ColorBufferPtr cb =
+        ColorBuffer::create(m_emulationGl.get(), m_emulationVk, p_width, p_height, p_internalFormat,
+                            p_frameworkFormat, handle, nullptr /*stream*/, p_linear);
     if (cb.get() == nullptr) {
         GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
             << "Failed to create ColorBuffer:" << handle << " format:" << p_internalFormat
@@ -1245,10 +1251,10 @@ HandleType FrameBuffer::createColorBufferWithResourceHandleLocked(int p_width, i
 HandleType FrameBuffer::createBuffer(uint64_t p_size, uint32_t memoryProperty) {
     AutoLock mutex(m_lock);
     AutoLock colorBufferMapLock(m_colorBufferMapLock);
-    return createBufferWithResourceHandleLocked(p_size, genHandle_locked(), memoryProperty);
+    return createBufferWithHandleLocked(p_size, genHandle_locked(), memoryProperty);
 }
 
-void FrameBuffer::createBufferWithResourceHandle(uint64_t size, HandleType handle) {
+void FrameBuffer::createBufferWithHandle(uint64_t size, HandleType handle) {
     AutoLock mutex(m_lock);
     AutoLock colorBufferMapLock(m_colorBufferMapLock);
 
@@ -1257,17 +1263,17 @@ void FrameBuffer::createBufferWithResourceHandle(uint64_t size, HandleType handl
             << "Buffer already exists with handle " << handle;
     }
 
-    createBufferWithResourceHandleLocked(size, handle, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    createBufferWithHandleLocked(size, handle, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 }
 
-HandleType FrameBuffer::createBufferWithResourceHandleLocked(int p_size, HandleType handle,
-                                                             uint32_t memoryProperty) {
+HandleType FrameBuffer::createBufferWithHandleLocked(int p_size, HandleType handle,
+                                                     uint32_t memoryProperty) {
     if (m_buffers.count(handle) != 0) {
         GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
             << "Buffer already exists with handle " << handle;
     }
 
-    BufferPtr buffer(Buffer::create(m_emulationGl.get(), m_emulationVk.get(), p_size, handle));
+    BufferPtr buffer(Buffer::create(m_emulationGl.get(), m_emulationVk, p_size, handle));
     if (!buffer) {
         ERR("Create buffer failed.\n");
         return 0;
@@ -1293,7 +1299,7 @@ int FrameBuffer::openColorBuffer(HandleType p_colorbuffer) {
         c = m_colorbuffers.find(p_colorbuffer);
         if (c == m_colorbuffers.end()) {
             // bad colorbuffer handle
-            ERR("FB: openColorBuffer cb handle %d not found", p_colorbuffer);
+            ERR("FB: openColorBuffer cb handle %#x not found", p_colorbuffer);
             return -1;
         }
         c->second.refcount++;
@@ -1869,15 +1875,15 @@ AsyncResult FrameBuffer::postImpl(HandleType p_colorbuffer, Post::CompletionCall
             if (iter.first == 0) {
                 cb = colorBuffer;
             } else {
-                uint32_t displayColorBufferHandle = 0;
-                if (getDisplayColorBuffer(iter.first, &displayColorBufferHandle) < 0) {
+                uint32_t colorBuffer;
+                if (getDisplayColorBuffer(iter.first, &colorBuffer) < 0) {
                     ERR("Failed to get color buffer for display %d, skip onPost", iter.first);
                     continue;
                 }
 
-                cb = findColorBuffer(displayColorBufferHandle);
+                cb = findColorBuffer(colorBuffer);
                 if (!cb) {
-                    ERR("Failed to find ColorBuffer %d, skip onPost", displayColorBufferHandle);
+                    ERR("Failed to find colorbuffer %d, skip onPost", colorBuffer);
                     continue;
                 }
             }
@@ -2095,7 +2101,7 @@ int FrameBuffer::getScreenshot(unsigned int nChannels, unsigned int* width, unsi
     int needed =
         useSnipping ? (nChannels * rect.size.w * rect.size.h) : (nChannels * (*width) * (*height));
 
-    if (*cPixels < (size_t)needed) {
+    if (*cPixels < needed) {
         *cPixels = needed;
         return -2;
     }
@@ -2108,7 +2114,7 @@ int FrameBuffer::getScreenshot(unsigned int nChannels, unsigned int* width, unsi
     // Transform the x, y coordinates given the rotation.
     // Assume (0, 0) represents the top left corner of the screen.
     if (useSnipping) {
-        int x = 0, y = 0;
+        int x, y;
         switch (desiredRotation) {
             case SKIN_ROTATION_0:
                 x = rect.pos.x;
@@ -2356,7 +2362,7 @@ void FrameBuffer::onSave(Stream* stream, const android::snapshot::ITextureSaverP
 
     // TODO(b/309858017): remove if when ready to bump snapshot version
     if (m_features.VulkanSnapshots.enabled) {
-        AutoLock procResourceLock(m_procOwnedResourcesLock);
+        AutoLock mutex(m_procOwnedResourcesLock);
         stream->putBe64(m_procOwnedResources.size());
         for (const auto& element : m_procOwnedResources) {
             stream->putBe64(element.first);
@@ -2560,8 +2566,7 @@ bool FrameBuffer::onLoad(Stream* stream,
         m_guestManagedColorBufferLifetime = stream->getByte();
         loadCollection(
             stream, &m_colorbuffers, [this, now](Stream* stream) -> ColorBufferMap::value_type {
-                ColorBufferPtr cb =
-                    ColorBuffer::onLoad(m_emulationGl.get(), m_emulationVk.get(), stream);
+                ColorBufferPtr cb = ColorBuffer::onLoad(m_emulationGl.get(), m_emulationVk, stream);
                 const HandleType handle = cb->getHndl();
                 const unsigned refCount = stream->getBe32();
                 const bool opened = stream->getByte();
@@ -2698,9 +2703,11 @@ void FrameBuffer::registerProcessCleanupCallback(void* key, std::function<void()
     if (!tInfo) return;
 
     auto& callbackMap = m_procOwnedCleanupCallbacks[tInfo->m_puid];
-    if (!callbackMap.insert({key, std::move(cb)}).second) {
-        ERR("%s: tried to override existing key %p ", __func__, key);
+    if (callbackMap.find(key) != callbackMap.end()) {
+        ERR("%s: tried to override existing key %p ",
+            __func__, key);
     }
+    callbackMap[key] = cb;
 }
 
 void FrameBuffer::unregisterProcessCleanupCallback(void* key) {
@@ -2709,12 +2716,12 @@ void FrameBuffer::unregisterProcessCleanupCallback(void* key) {
     if (!tInfo) return;
 
     auto& callbackMap = m_procOwnedCleanupCallbacks[tInfo->m_puid];
-    auto erasedCount = callbackMap.erase(key);
-    if (erasedCount == 0) {
+    if (callbackMap.find(key) == callbackMap.end()) {
         ERR("%s: tried to erase nonexistent key %p "
             "associated with process %llu",
             __func__, key, (unsigned long long)(tInfo->m_puid));
     }
+    callbackMap.erase(key);
 }
 
 const ProcessResources* FrameBuffer::getProcessResources(uint64_t puid) {
@@ -2767,7 +2774,7 @@ int FrameBuffer::setDisplayPose(uint32_t displayId, int32_t x, int32_t y, uint32
 }
 
 void FrameBuffer::sweepColorBuffersLocked() {
-    HandleType handleToDestroy = 0;
+    HandleType handleToDestroy;
     while (mOutstandingColorBufferDestroys.tryReceive(&handleToDestroy)) {
         decColorBufferRefCountLocked(handleToDestroy);
     }
@@ -2799,6 +2806,41 @@ void FrameBuffer::asyncWaitForGpuVulkanQsriWithCb(uint64_t image, FenceCompletio
 
 void FrameBuffer::setGuestManagedColorBufferLifetime(bool guestManaged) {
     m_guestManagedColorBufferLifetime = guestManaged;
+}
+
+bool FrameBuffer::platformImportResource(uint32_t handle, uint32_t info, void* resource) {
+    if (!resource) {
+        ERR("Error: resource was null");
+    }
+
+    AutoLock mutex(m_lock);
+
+    ColorBufferPtr colorBuffer = findColorBuffer(handle);
+    if (!colorBuffer) {
+        ERR("Error: resource %u not found as a ColorBuffer", handle);
+        return false;
+    }
+
+    uint32_t type = (info & RESOURCE_TYPE_MASK);
+    bool preserveContent = (info & RESOURCE_USE_PRESERVE);
+
+    switch (type) {
+#if GFXSTREAM_ENABLE_HOST_GLES
+        case RESOURCE_TYPE_EGL_NATIVE_PIXMAP:
+            return colorBuffer->glOpImportEglNativePixmap(resource, preserveContent);
+#endif
+        // Note: Additional non-EGL resource-types can be added here, and will
+        // be propagated through color-buffer import functionality
+        case RESOURCE_TYPE_VK_EXT_MEMORY_HANDLE:
+            // No support for preserveContent for Vulkan external memory handles
+            assert(!preserveContent);
+            return colorBuffer->importNativeResource(resource, type);
+        default:
+            ERR("Error: unsupported resource type: %u", type);
+            return false;
+    }
+
+    return true;
 }
 
 std::unique_ptr<BorrowedImageInfo> FrameBuffer::borrowColorBufferForComposition(
@@ -2847,7 +2889,7 @@ void FrameBuffer::logVulkanDeviceLost() {
     if (!m_emulationVk) {
         GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "Device lost without VkEmulation?";
     }
-    m_emulationVk->onVkDeviceLost();
+    vk::onVkDeviceLost();
 }
 
 void FrameBuffer::logVulkanOutOfMemory(VkResult result, const char* function, int line,
@@ -2937,7 +2979,7 @@ bool FrameBuffer::flushColorBufferFromVk(HandleType colorBufferHandle) {
     AutoLock mutex(m_lock);
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
-        ERR("%s: Failed to find ColorBuffer:%d", __func__, colorBufferHandle);
+        ERR("Failed to find ColorBuffer:%d", colorBufferHandle);
         return false;
     }
     return colorBuffer->flushFromVk();
@@ -2949,7 +2991,7 @@ bool FrameBuffer::flushColorBufferFromVkBytes(HandleType colorBufferHandle, cons
 
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
-        ERR("%s: Failed to find ColorBuffer:%d", __func__, colorBufferHandle);
+        ERR("Failed to find ColorBuffer:%d", colorBufferHandle);
         return false;
     }
     return colorBuffer->flushFromVkBytes(bytes, bytesSize);
@@ -2964,10 +3006,21 @@ bool FrameBuffer::invalidateColorBufferForVk(HandleType colorBufferHandle) {
     AutoLock mutex(m_lock);
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
-        VERBOSE("%s: Failed to find ColorBuffer:%d", __func__, colorBufferHandle);
+        ERR("Failed to find ColorBuffer:%d", colorBufferHandle);
         return false;
     }
     return colorBuffer->invalidateForVk();
+}
+
+int FrameBuffer::waitSyncColorBuffer(HandleType colorBufferHandle) {
+    AutoLock mutex(m_lock);
+
+    ColorBufferPtr colorBuffer = findColorBuffer(colorBufferHandle);
+    if (!colorBuffer) {
+        return -1;
+    }
+
+    return colorBuffer->waitSync();
 }
 
 std::optional<BlobDescriptorInfo> FrameBuffer::exportColorBuffer(HandleType colorBufferHandle) {
@@ -3003,29 +3056,6 @@ HandleType FrameBuffer::getEmulatedEglWindowSurfaceColorBufferHandle(HandleType 
 
     return it->second;
 }
-
-#ifdef CONFIG_AEMU
-void FrameBuffer::unregisterVulkanInstance(uint64_t id) const {
-    get_emugl_vm_operations().vulkanInstanceUnregister(id);
-}
-
-void FrameBuffer::registerVulkanInstance(uint64_t id, const char* appName) const {
-    auto* tInfo = RenderThreadInfo::get();
-    std::string process_name;
-    if (tInfo && tInfo->m_processName.has_value()) {
-        process_name = tInfo->m_processName.value();
-        // for deqp: com.drawelements.deqp:testercore
-        // remove the ":testercore" for deqp
-        auto position = process_name.find(":");
-        if (position != std::string::npos) {
-            process_name = process_name.substr(0, position);
-        }
-    } else if(appName) {
-        process_name = std::string(appName);
-    }
-    get_emugl_vm_operations().vulkanInstanceRegister(id, process_name.c_str());
-}
-#endif
 
 void FrameBuffer::createTrivialContext(HandleType shared, HandleType* contextOut,
                                        HandleType* surfOut) {
@@ -3089,7 +3119,7 @@ bool FrameBuffer::setEmulatedEglWindowSurfaceColorBuffer(HandleType p_surface,
         AutoLock colorBufferMapLock(m_colorBufferMapLock);
         ColorBufferMap::iterator c(m_colorbuffers.find(p_colorbuffer));
         if (c == m_colorbuffers.end()) {
-            ERR("bad color buffer handle %d", p_colorbuffer);
+            ERR("bad color buffer handle %#x", p_colorbuffer);
             // bad colorbuffer handle
             return false;
         }
@@ -3388,13 +3418,6 @@ EmulationGl& FrameBuffer::getEmulationGl() {
     return *m_emulationGl;
 }
 
-VkEmulation& FrameBuffer::getEmulationVk() {
-    if (!m_emulationVk) {
-        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "GL/EGL emulation not enabled.";
-    }
-    return *m_emulationVk;
-}
-
 EGLDisplay FrameBuffer::getDisplay() const {
     if (!m_emulationGl) {
         GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "EGL emulation not enabled.";
@@ -3626,7 +3649,7 @@ bool FrameBuffer::platformDestroySharedEglContext(void* underlyingContext) {
 bool FrameBuffer::flushColorBufferFromGl(HandleType colorBufferHandle) {
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
-        ERR("%s: Failed to find ColorBuffer:%d", __func__, colorBufferHandle);
+        ERR("Failed to find ColorBuffer:%d", colorBufferHandle);
         return false;
     }
     return colorBuffer->flushFromGl();
@@ -3635,7 +3658,7 @@ bool FrameBuffer::flushColorBufferFromGl(HandleType colorBufferHandle) {
 bool FrameBuffer::invalidateColorBufferForGl(HandleType colorBufferHandle) {
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
-        VERBOSE("%s: Failed to find ColorBuffer:%d", __func__, colorBufferHandle);
+        ERR("Failed to find ColorBuffer:%d", colorBufferHandle);
         return false;
     }
     return colorBuffer->invalidateForGl();
@@ -3713,20 +3736,20 @@ bool FrameBuffer::bindContext(HandleType p_context, HandleType p_drawSurface,
     if (p_context || p_drawSurface || p_readSurface) {
         ctx = getContext_locked(p_context);
         if (!ctx) return false;
-        auto drawWindowIt = m_windows.find(p_drawSurface);
-        if (drawWindowIt == m_windows.end()) {
+        EmulatedEglWindowSurfaceMap::iterator w(m_windows.find(p_drawSurface));
+        if (w == m_windows.end()) {
             // bad surface handle
             return false;
         }
-        draw = (*drawWindowIt).second.first;
+        draw = (*w).second.first;
 
         if (p_readSurface != p_drawSurface) {
-            auto readWindowIt = m_windows.find(p_readSurface);
-            if (readWindowIt == m_windows.end()) {
+            EmulatedEglWindowSurfaceMap::iterator w(m_windows.find(p_readSurface));
+            if (w == m_windows.end()) {
                 // bad surface handle
                 return false;
             }
-            read = (*readWindowIt).second.first;
+            read = (*w).second.first;
         } else {
             read = draw;
         }

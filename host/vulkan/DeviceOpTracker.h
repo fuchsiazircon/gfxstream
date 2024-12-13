@@ -25,7 +25,6 @@
 #include <variant>
 
 #include "VulkanDispatch.h"
-#include "aemu/base/ThreadAnnotations.h"
 
 namespace gfxstream {
 namespace vk {
@@ -60,8 +59,11 @@ class DeviceOpTracker {
     // semaphore can be destroyed once the waitable has finished.
     void AddPendingGarbage(DeviceOpWaitable waitable, VkSemaphore semaphore);
 
-    // Checks for completion of previously submitted waitables and destroys dependent
-    // objects.
+    // Checks for completion of previously submitted waitables and sets their state accordingly .
+    // This function is thread-safe
+    void Poll();
+
+    // Calls Poll(), and also destroys dependent objects accordingly
     void PollAndProcessGarbage();
 
     void OnDestroyDevice();
@@ -80,7 +82,7 @@ class DeviceOpTracker {
         std::chrono::time_point<std::chrono::system_clock> timepoint;
     };
     std::mutex mPollFunctionsMutex;
-    std::deque<PollFunction> mPollFunctions GUARDED_BY(mPollFunctionsMutex);
+    std::deque<PollFunction> mPollFunctions;
 
     struct PendingGarbage {
         DeviceOpWaitable waitable;
@@ -88,7 +90,7 @@ class DeviceOpTracker {
         std::chrono::time_point<std::chrono::system_clock> timepoint;
     };
     std::mutex mPendingGarbageMutex;
-    std::deque<PendingGarbage> mPendingGarbage GUARDED_BY(mPendingGarbageMutex);
+    std::deque<PendingGarbage> mPendingGarbage;
 };
 
 class DeviceOpBuilder {

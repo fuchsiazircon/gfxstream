@@ -20,7 +20,6 @@
 #include <variant>
 
 #include "FrameBuffer.h"
-#include "GraphicsDriverLock.h"
 #include "RenderChannelImpl.h"
 #include "RenderThread.h"
 #include "aemu/base/system/System.h"
@@ -183,23 +182,17 @@ void RendererImpl::stop(bool wait) {
                             std::make_move_iterator(channels.begin()),
                             std::make_move_iterator(channels.end()));
 
+    if (!wait) {
+        return;
+    }
+
     // Each render channel is referenced in the corresponing pipe object, so
     // even if we clear the |channels| vector they could still be alive
     // for a while. This means we need to make sure to wait for render thread
     // exit explicitly.
     for (const auto& c : mStoppedChannels) {
-        c->renderThread()->waitForFinished();
-        {
-            android::base::AutoLock driverLock(*graphicsDriverLock());
-            c->renderThread()->sendExitSignal();
-            c->renderThread()->wait();
-        }
+        c->renderThread()->wait();
     }
-
-    if (!wait) {
-        return;
-    }
-
     mCleanupThread->waitForCleanup();
     mStoppedChannels.clear();
 }
@@ -229,12 +222,7 @@ void RendererImpl::cleanupRenderThreads() {
         c->stop();
     }
     for (const auto& c : channels) {
-        c->renderThread()->waitForFinished();
-        {
-            android::base::AutoLock driverLock(*graphicsDriverLock());
-            c->renderThread()->sendExitSignal();
-            c->renderThread()->wait();
-        }
+        c->renderThread()->wait();
     }
 }
 
@@ -306,13 +294,7 @@ void RendererImpl::addressSpaceGraphicsConsumerDestroy(void* consumer) {
         android::base::AutoLock lock(mAddressSpaceRenderThreadLock);
         mAddressSpaceRenderThreads.erase(thread);
     }
-
-    thread->waitForFinished();
-    {
-        android::base::AutoLock driverLock(*graphicsDriverLock());
-        thread->sendExitSignal();
-        thread->wait();
-    }
+    thread->wait();
     delete thread;
 }
 
@@ -328,7 +310,7 @@ void RendererImpl::addressSpaceGraphicsConsumerSave(void* consumer, android::bas
 
 void RendererImpl::addressSpaceGraphicsConsumerPostSave(void* consumer) {
     RenderThread* thread = (RenderThread*)consumer;
-    thread->resume();
+    thread->resume(true);
 }
 
 void RendererImpl::addressSpaceGraphicsConsumerRegisterPostLoadRenderThread(void* consumer) {
@@ -355,11 +337,11 @@ void RendererImpl::pauseAllPreSave() {
     waitForProcessCleanup();
 }
 
-void RendererImpl::resumeAll() {
+void RendererImpl::resumeAll(bool waitForSave) {
     {
         android::base::AutoLock lock(mAddressSpaceRenderThreadLock);
         for (const auto t : mAdditionalPostLoadRenderThreads) {
-            t->resume();
+            t->resume(waitForSave);
         }
     }
     {
@@ -368,10 +350,10 @@ void RendererImpl::resumeAll() {
             return;
         }
         for (const auto& c : mChannels) {
-            c->renderThread()->resume();
+            c->renderThread()->resume(waitForSave);
         }
         for (const auto& thread : mAddressSpaceRenderThreads) {
-            thread->resume();
+            thread->resume(waitForSave);
         }
         mAdditionalPostLoadRenderThreads.clear();
     }
@@ -569,12 +551,12 @@ void RendererImpl::cleanupProcGLObjects(uint64_t puid) {
 static struct AndroidVirtioGpuOps sVirtioGpuOps = {
     .create_buffer_with_handle =
         [](uint64_t size, uint32_t handle) {
-            FrameBuffer::getFB()->createBufferWithResourceHandle(size, handle);
+            FrameBuffer::getFB()->createBufferWithHandle(size, handle);
         },
     .create_color_buffer_with_handle =
         [](uint32_t width, uint32_t height, uint32_t format, uint32_t fwkFormat, uint32_t handle,
            bool linear) {
-            FrameBuffer::getFB()->createColorBufferWithResourceHandle(
+            FrameBuffer::getFB()->createColorBufferWithHandle(
                 width, height, (GLenum)format, (FrameworkFormat)fwkFormat, handle, linear);
         },
     .open_color_buffer = [](uint32_t handle) { FrameBuffer::getFB()->openColorBuffer(handle); },

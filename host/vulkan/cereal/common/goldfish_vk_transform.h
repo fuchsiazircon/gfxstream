@@ -1930,26 +1930,6 @@ void transform_fromhost_VkMultiviewPerViewAttributesInfoNVX(
     VkDecoderGlobalState* resourceTracker, VkMultiviewPerViewAttributesInfoNVX* toTransform);
 
 #endif
-#ifdef VK_KHR_multiview
-DEFINE_ALIAS_FUNCTION(transform_tohost_VkRenderPassMultiviewCreateInfo,
-                      transform_tohost_VkRenderPassMultiviewCreateInfoKHR)
-
-DEFINE_ALIAS_FUNCTION(transform_fromhost_VkRenderPassMultiviewCreateInfo,
-                      transform_fromhost_VkRenderPassMultiviewCreateInfoKHR)
-
-DEFINE_ALIAS_FUNCTION(transform_tohost_VkPhysicalDeviceMultiviewFeatures,
-                      transform_tohost_VkPhysicalDeviceMultiviewFeaturesKHR)
-
-DEFINE_ALIAS_FUNCTION(transform_fromhost_VkPhysicalDeviceMultiviewFeatures,
-                      transform_fromhost_VkPhysicalDeviceMultiviewFeaturesKHR)
-
-DEFINE_ALIAS_FUNCTION(transform_tohost_VkPhysicalDeviceMultiviewProperties,
-                      transform_tohost_VkPhysicalDeviceMultiviewPropertiesKHR)
-
-DEFINE_ALIAS_FUNCTION(transform_fromhost_VkPhysicalDeviceMultiviewProperties,
-                      transform_fromhost_VkPhysicalDeviceMultiviewPropertiesKHR)
-
-#endif
 #ifdef VK_KHR_get_physical_device_properties2
 DEFINE_ALIAS_FUNCTION(transform_tohost_VkPhysicalDeviceFeatures2,
                       transform_tohost_VkPhysicalDeviceFeatures2KHR)
@@ -2408,28 +2388,6 @@ DEFINE_ALIAS_FUNCTION(transform_tohost_VkPhysicalDeviceShaderSubgroupExtendedTyp
 
 DEFINE_ALIAS_FUNCTION(transform_fromhost_VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures,
                       transform_fromhost_VkPhysicalDeviceShaderSubgroupExtendedTypesFeaturesKHR)
-
-#endif
-#ifdef VK_KHR_global_priority
-void transform_tohost_VkDeviceQueueGlobalPriorityCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkDeviceQueueGlobalPriorityCreateInfoKHR* toTransform);
-
-void transform_fromhost_VkDeviceQueueGlobalPriorityCreateInfoKHR(
-    VkDecoderGlobalState* resourceTracker, VkDeviceQueueGlobalPriorityCreateInfoKHR* toTransform);
-
-void transform_tohost_VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR* toTransform);
-
-void transform_fromhost_VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR(
-    VkDecoderGlobalState* resourceTracker,
-    VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR* toTransform);
-
-void transform_tohost_VkQueueFamilyGlobalPriorityPropertiesKHR(
-    VkDecoderGlobalState* resourceTracker, VkQueueFamilyGlobalPriorityPropertiesKHR* toTransform);
-
-void transform_fromhost_VkQueueFamilyGlobalPriorityPropertiesKHR(
-    VkDecoderGlobalState* resourceTracker, VkQueueFamilyGlobalPriorityPropertiesKHR* toTransform);
 
 #endif
 #ifdef VK_KHR_vulkan_memory_model

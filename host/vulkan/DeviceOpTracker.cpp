@@ -27,7 +27,7 @@ namespace {
 using emugl::ABORT_REASON_OTHER;
 using emugl::FatalError;
 
-constexpr const size_t kSizeLoggingThreshold = 200;
+constexpr const size_t kSizeLoggingThreshold = 20;
 constexpr const auto kSizeLoggingTimeThreshold = std::chrono::seconds(1);
 
 constexpr const auto kAutoDeleteTimeThreshold = std::chrono::seconds(5);
@@ -68,7 +68,7 @@ void DeviceOpTracker::AddPendingGarbage(DeviceOpWaitable waitable, VkSemaphore s
     }
 }
 
-void DeviceOpTracker::PollAndProcessGarbage() {
+void DeviceOpTracker::Poll() {
     std::lock_guard<std::mutex> lock(mPollFunctionsMutex);
     mPollFunctions.erase(std::remove_if(mPollFunctions.begin(), mPollFunctions.end(),
                                         [](const PollFunction& pollingFunc) {
@@ -82,17 +82,20 @@ void DeviceOpTracker::PollAndProcessGarbage() {
         // when many requests have been done in a small amount of time.
         const auto now = std::chrono::system_clock::now();
         const auto old = now - kSizeLoggingTimeThreshold;
-        size_t numOldFuncs = std::count_if(
+        int numOldFuncs = std::count_if(
             mPollFunctions.begin(), mPollFunctions.end(), [old](const PollFunction& pollingFunc) {
                 return (pollingFunc.timepoint < old);
             });
         if (numOldFuncs > kSizeLoggingThreshold) {
-            //TODO(b/382028853): should be a warning
-            VERBOSE("VkDevice:%p has %d pending waitables, %d taking more than %d milliseconds.",
+            WARN("VkDevice:%p has %d pending waitables, %d taking more than %d milliseconds.",
                  mDevice, mPollFunctions.size(), numOldFuncs,
                  std::chrono::duration_cast<std::chrono::milliseconds>(kSizeLoggingTimeThreshold));
         }
     }
+}
+
+void DeviceOpTracker::PollAndProcessGarbage() {
+    Poll();
 
     const auto now = std::chrono::system_clock::now();
     const auto old = now - kAutoDeleteTimeThreshold;

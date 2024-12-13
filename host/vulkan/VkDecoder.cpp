@@ -40,7 +40,6 @@
 #include "FrameBuffer.h"
 #include "VkDecoderGlobalState.h"
 #include "VkDecoderSnapshot.h"
-#include "VulkanBoxedHandles.h"
 #include "VulkanDispatch.h"
 #include "VulkanStream.h"
 #include "aemu/base/BumpPool.h"
@@ -71,8 +70,11 @@ class VkDecoder::Impl {
           m_state(VkDecoderGlobalState::get()),
           m_vkStream(nullptr, m_state->getFeatures()),
           m_vkMemReadingStream(nullptr, m_state->getFeatures()),
-          m_boxedHandleCreateMapping(m_state),
           m_boxedHandleUnwrapMapping(m_state),
+          m_boxedHandleCreateMapping(m_state),
+          m_boxedHandleDestroyMapping(m_state),
+          m_boxedHandleUnwrapAndDeleteMapping(m_state),
+          m_boxedHandleUnwrapAndDeletePreserveBoxedMapping(m_state),
           m_prevSeqno(std::nullopt),
           m_queueSubmitWithCommandsEnabled(
               m_state->getFeatures().VulkanQueueSubmitWithCommands.enabled),
@@ -92,9 +94,12 @@ class VkDecoder::Impl {
     VkDecoderGlobalState* m_state;
     VulkanStream m_vkStream;
     VulkanMemReadingStream m_vkMemReadingStream;
-    BoxedHandleCreateMapping m_boxedHandleCreateMapping;
     BoxedHandleUnwrapMapping m_boxedHandleUnwrapMapping;
+    BoxedHandleCreateMapping m_boxedHandleCreateMapping;
+    BoxedHandleDestroyMapping m_boxedHandleDestroyMapping;
+    BoxedHandleUnwrapAndDeleteMapping m_boxedHandleUnwrapAndDeleteMapping;
     android::base::BumpPool m_pool;
+    BoxedHandleUnwrapAndDeletePreserveBoxedMapping m_boxedHandleUnwrapAndDeletePreserveBoxedMapping;
     std::optional<uint32_t> m_prevSeqno;
     bool m_queueSubmitWithCommandsEnabled = false;
     const bool m_snapshotsEnabled = false;
@@ -126,6 +131,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
     if (len < 8) return 0;
     unsigned char* ptr = (unsigned char*)buf;
     const unsigned char* const end = (const unsigned char*)buf + len;
+    if (m_forSnapshotLoad) {
+        ptr += m_state->setCreatedHandlesForSnapshotLoad(ptr);
+    }
     while (end - ptr >= 8) {
         const uint8_t* packet = (const uint8_t*)ptr;
         uint32_t opcode = *(uint32_t*)ptr;
@@ -220,6 +228,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 .setAnnotations(std::move(executionData))
                 .build();
 
+        auto vk = m_vk;
         switch (opcode) {
 #ifdef VK_VERSION_1_0
             case OP_vkCreateInstance: {
@@ -1034,8 +1043,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 VkResult vkEnumerateInstanceExtensionProperties_VkResult_return = (VkResult)0;
                 vkEnumerateInstanceExtensionProperties_VkResult_return =
-                    m_vk->vkEnumerateInstanceExtensionProperties(pLayerName, pPropertyCount,
-                                                                 pProperties);
+                    vk->vkEnumerateInstanceExtensionProperties(pLayerName, pPropertyCount,
+                                                               pProperties);
                 if ((vkEnumerateInstanceExtensionProperties_VkResult_return) ==
                     VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
@@ -1248,7 +1257,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 }
                 VkResult vkEnumerateInstanceLayerProperties_VkResult_return = (VkResult)0;
                 vkEnumerateInstanceLayerProperties_VkResult_return =
-                    m_vk->vkEnumerateInstanceLayerProperties(pPropertyCount, pProperties);
+                    vk->vkEnumerateInstanceLayerProperties(pPropertyCount, pProperties);
                 if ((vkEnumerateInstanceLayerProperties_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 m_state->on_CheckOutOfMemory(vkEnumerateInstanceLayerProperties_VkResult_return,
@@ -2662,11 +2671,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                       "VkDecoder vkGetFenceStatus");
                 VkDevice device;
                 VkFence fence;
-                // Begin global wrapped dispatchable handle unboxing for device;
+                // Begin non wrapped dispatchable handle unboxing for device;
                 uint64_t cgen_var_0;
                 memcpy((uint64_t*)&cgen_var_0, *readStreamPtrPtr, 1 * 8);
                 *readStreamPtrPtr += 1 * 8;
                 *(VkDevice*)&device = (VkDevice)(VkDevice)((VkDevice)(*&cgen_var_0));
+                auto unboxed_device = unbox_VkDevice(device);
+                auto vk = dispatch_VkDevice(device);
+                // End manual dispatchable handle unboxing for device;
                 uint64_t cgen_var_1;
                 memcpy((uint64_t*)&cgen_var_1, *readStreamPtrPtr, 1 * 8);
                 *readStreamPtrPtr += 1 * 8;
@@ -2676,8 +2688,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             (unsigned long long)device, (unsigned long long)fence);
                 }
                 VkResult vkGetFenceStatus_VkResult_return = (VkResult)0;
-                vkGetFenceStatus_VkResult_return =
-                    m_state->on_vkGetFenceStatus(&m_pool, snapshotApiCallInfo, device, fence);
+                vkGetFenceStatus_VkResult_return = vk->vkGetFenceStatus(unboxed_device, fence);
                 if ((vkGetFenceStatus_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 m_state->on_CheckOutOfMemory(vkGetFenceStatus_VkResult_return, opcode, context);
@@ -2702,11 +2713,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 const VkFence* pFences;
                 VkBool32 waitAll;
                 uint64_t timeout;
-                // Begin global wrapped dispatchable handle unboxing for device;
+                // Begin non wrapped dispatchable handle unboxing for device;
                 uint64_t cgen_var_0;
                 memcpy((uint64_t*)&cgen_var_0, *readStreamPtrPtr, 1 * 8);
                 *readStreamPtrPtr += 1 * 8;
                 *(VkDevice*)&device = (VkDevice)(VkDevice)((VkDevice)(*&cgen_var_0));
+                auto unboxed_device = unbox_VkDevice(device);
+                auto vk = dispatch_VkDevice(device);
+                // End manual dispatchable handle unboxing for device;
                 memcpy((uint32_t*)&fenceCount, *readStreamPtrPtr, sizeof(uint32_t));
                 *readStreamPtrPtr += sizeof(uint32_t);
                 vkReadStream->alloc((void**)&pFences, ((fenceCount)) * sizeof(const VkFence));
@@ -2734,8 +2748,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (m_queueSubmitWithCommandsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkWaitForFences_VkResult_return = (VkResult)0;
-                vkWaitForFences_VkResult_return = m_state->on_vkWaitForFences(
-                    &m_pool, snapshotApiCallInfo, device, fenceCount, pFences, waitAll, timeout);
+                vkWaitForFences_VkResult_return =
+                    vk->vkWaitForFences(unboxed_device, fenceCount, pFences, waitAll, timeout);
                 if ((vkWaitForFences_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 m_state->on_CheckOutOfMemory(vkWaitForFences_VkResult_return, opcode, context);
@@ -4579,11 +4593,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 const VkPipelineLayoutCreateInfo* pCreateInfo;
                 const VkAllocationCallbacks* pAllocator;
                 VkPipelineLayout* pPipelineLayout;
-                // Begin global wrapped dispatchable handle unboxing for device;
+                // Begin non wrapped dispatchable handle unboxing for device;
                 uint64_t cgen_var_0;
                 memcpy((uint64_t*)&cgen_var_0, *readStreamPtrPtr, 1 * 8);
                 *readStreamPtrPtr += 1 * 8;
                 *(VkDevice*)&device = (VkDevice)(VkDevice)((VkDevice)(*&cgen_var_0));
+                auto unboxed_device = unbox_VkDevice(device);
+                auto vk = dispatch_VkDevice(device);
+                // End manual dispatchable handle unboxing for device;
                 vkReadStream->alloc((void**)&pCreateInfo, sizeof(const VkPipelineLayoutCreateInfo));
                 reservedunmarshal_VkPipelineLayoutCreateInfo(
                     vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
@@ -4620,23 +4637,26 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             ioStream, (unsigned long long)device, (unsigned long long)pCreateInfo,
                             (unsigned long long)pAllocator, (unsigned long long)pPipelineLayout);
                 }
+                m_state->lock();
                 VkResult vkCreatePipelineLayout_VkResult_return = (VkResult)0;
-                vkCreatePipelineLayout_VkResult_return = m_state->on_vkCreatePipelineLayout(
-                    &m_pool, snapshotApiCallInfo, device, pCreateInfo, pAllocator, pPipelineLayout);
+                vkCreatePipelineLayout_VkResult_return = vk->vkCreatePipelineLayout(
+                    unboxed_device, pCreateInfo, pAllocator, pPipelineLayout);
                 if ((vkCreatePipelineLayout_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 m_state->on_CheckOutOfMemory(vkCreatePipelineLayout_VkResult_return, opcode,
                                              context);
+                m_state->unlock();
                 vkStream->unsetHandleMapping();
-                // Begin manual non dispatchable handle create for pPipelineLayout;
-                vkStream->unsetHandleMapping();
+                // Begin auto non dispatchable handle create for pPipelineLayout;
+                if (vkCreatePipelineLayout_VkResult_return == VK_SUCCESS)
+                    vkStream->setHandleMapping(&m_boxedHandleCreateMapping);
                 uint64_t cgen_var_3;
                 static_assert(8 == sizeof(VkPipelineLayout),
                               "handle map overwrite requires VkPipelineLayout to be 8 bytes long");
                 vkStream->handleMapping()->mapHandles_VkPipelineLayout(
                     (VkPipelineLayout*)pPipelineLayout, 1);
                 vkStream->write((VkPipelineLayout*)pPipelineLayout, 8 * 1);
-                // Begin manual non dispatchable handle create for pPipelineLayout;
+                // Begin auto non dispatchable handle create for pPipelineLayout;
                 vkStream->setHandleMapping(&m_boxedHandleUnwrapMapping);
                 vkStream->write(&vkCreatePipelineLayout_VkResult_return, sizeof(VkResult));
                 vkStream->commitWrite();
@@ -4694,11 +4714,11 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             ioStream, (unsigned long long)device,
                             (unsigned long long)pipelineLayout, (unsigned long long)pAllocator);
                 }
-                std::function<void()> delayed_remove_callback = [device, pipelineLayout,
+                std::function<void()> delayed_remove_callback = [vk, unboxed_device, pipelineLayout,
                                                                  pAllocator]() {
-                    auto m_state = VkDecoderGlobalState::get();
-                    m_state->on_vkDestroyPipelineLayout(nullptr, nullptr, device, pipelineLayout,
-                                                        pAllocator);
+                    auto state = VkDecoderGlobalState::get();
+                    // state already locked;
+                    vk->vkDestroyPipelineLayout(unboxed_device, pipelineLayout, pAllocator);
                 };
                 vkStream->unsetHandleMapping();
                 if (m_snapshotsEnabled) {
@@ -10562,11 +10582,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 VkDevice device;
                 const VkSemaphoreWaitInfo* pWaitInfo;
                 uint64_t timeout;
-                // Begin global wrapped dispatchable handle unboxing for device;
+                // Begin non wrapped dispatchable handle unboxing for device;
                 uint64_t cgen_var_0;
                 memcpy((uint64_t*)&cgen_var_0, *readStreamPtrPtr, 1 * 8);
                 *readStreamPtrPtr += 1 * 8;
                 *(VkDevice*)&device = (VkDevice)(VkDevice)((VkDevice)(*&cgen_var_0));
+                auto unboxed_device = unbox_VkDevice(device);
+                auto vk = dispatch_VkDevice(device);
+                // End manual dispatchable handle unboxing for device;
                 vkReadStream->alloc((void**)&pWaitInfo, sizeof(const VkSemaphoreWaitInfo));
                 reservedunmarshal_VkSemaphoreWaitInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                       (VkSemaphoreWaitInfo*)(pWaitInfo),
@@ -10585,8 +10608,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                 if (m_queueSubmitWithCommandsEnabled)
                     seqnoPtr->fetch_add(1, std::memory_order_seq_cst);
                 VkResult vkWaitSemaphores_VkResult_return = (VkResult)0;
-                vkWaitSemaphores_VkResult_return = m_state->on_vkWaitSemaphores(
-                    &m_pool, snapshotApiCallInfo, device, pWaitInfo, timeout);
+                vkWaitSemaphores_VkResult_return =
+                    vk->vkWaitSemaphores(unboxed_device, pWaitInfo, timeout);
                 if ((vkWaitSemaphores_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 m_state->on_CheckOutOfMemory(vkWaitSemaphores_VkResult_return, opcode, context);
@@ -10606,11 +10629,14 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                       "VkDecoder vkSignalSemaphore");
                 VkDevice device;
                 const VkSemaphoreSignalInfo* pSignalInfo;
-                // Begin global wrapped dispatchable handle unboxing for device;
+                // Begin non wrapped dispatchable handle unboxing for device;
                 uint64_t cgen_var_0;
                 memcpy((uint64_t*)&cgen_var_0, *readStreamPtrPtr, 1 * 8);
                 *readStreamPtrPtr += 1 * 8;
                 *(VkDevice*)&device = (VkDevice)(VkDevice)((VkDevice)(*&cgen_var_0));
+                auto unboxed_device = unbox_VkDevice(device);
+                auto vk = dispatch_VkDevice(device);
+                // End manual dispatchable handle unboxing for device;
                 vkReadStream->alloc((void**)&pSignalInfo, sizeof(const VkSemaphoreSignalInfo));
                 reservedunmarshal_VkSemaphoreSignalInfo(vkReadStream, VK_STRUCTURE_TYPE_MAX_ENUM,
                                                         (VkSemaphoreSignalInfo*)(pSignalInfo),
@@ -10624,8 +10650,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                             (unsigned long long)device, (unsigned long long)pSignalInfo);
                 }
                 VkResult vkSignalSemaphore_VkResult_return = (VkResult)0;
-                vkSignalSemaphore_VkResult_return = m_state->on_vkSignalSemaphore(
-                    &m_pool, snapshotApiCallInfo, device, pSignalInfo);
+                vkSignalSemaphore_VkResult_return =
+                    vk->vkSignalSemaphore(unboxed_device, pSignalInfo);
                 if ((vkSignalSemaphore_VkResult_return) == VK_ERROR_DEVICE_LOST)
                     m_state->on_DeviceLost();
                 m_state->on_CheckOutOfMemory(vkSignalSemaphore_VkResult_return, opcode, context);
@@ -21718,10 +21744,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             }
 #endif
             default: {
-                if (m_snapshotsEnabled) {
-                    m_state->snapshot()->destroyApiCallInfoIfUnused(snapshotApiCallInfo);
-                }
-
                 m_pool.freeAll();
                 return ptr - (unsigned char*)buf;
             }
@@ -21733,6 +21755,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
 
         ptr += packetLen;
         vkStream->clearPool();
+    }
+    if (m_forSnapshotLoad) {
+        m_state->clearCreatedHandlesForSnapshotLoad();
     }
     m_pool.freeAll();
     return ptr - (unsigned char*)buf;

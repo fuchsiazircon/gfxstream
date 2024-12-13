@@ -10,10 +10,8 @@
 #include "GfxStreamRenderControlConnection.h"
 
 #if defined(__ANDROID__)
-#include "android-base/file.h"
 #include "android-base/properties.h"
 #endif
-#include "aemu/base/Process.h"
 
 constexpr const auto kEglProp = "ro.hardware.egl";
 
@@ -120,12 +118,6 @@ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo) {
         rcEnc->queryVersion();
 
         rcEnc->rcSetPuid(rcEnc, puid);
-
-        static constexpr const char kRcMetadataKeyProcessName[] = "process_name";
-        const std::string process_name = gfxstream::guest::getProcessName();
-        rcEnc->rcSetProcessMetadata(rcEnc, const_cast<char*>(kRcMetadataKeyProcessName),
-                                    const_cast<RenderControlByte*>(process_name.c_str()),
-                                    process_name.length() + 1);
 
         if (vkInfo) {
             rcEnc->setVulkanFeatureInfo(vkInfo);

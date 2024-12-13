@@ -20,67 +20,68 @@ namespace gfxstream {
 namespace vk {
 
 /*static*/
-std::unique_ptr<ColorBufferVk> ColorBufferVk::create(VkEmulation& vkEmulation, uint32_t handle,
-                                                     uint32_t width, uint32_t height, GLenum format,
+std::unique_ptr<ColorBufferVk> ColorBufferVk::create(uint32_t handle, uint32_t width,
+                                                     uint32_t height, GLenum format,
                                                      FrameworkFormat frameworkFormat,
                                                      bool vulkanOnly, uint32_t memoryProperty,
                                                      android::base::Stream* stream) {
-    if (!vkEmulation.createVkColorBuffer(width, height, format, frameworkFormat, handle, vulkanOnly,
-                                         memoryProperty)) {
+    if (!createVkColorBuffer(width, height, format, frameworkFormat, handle, vulkanOnly,
+                             memoryProperty)) {
         GL_LOG("Failed to create ColorBufferVk:%d", handle);
         return nullptr;
     }
-    if (vkEmulation.getFeatures().VulkanSnapshots.enabled && stream) {
+    if (getGlobalVkEmulation()->features.VulkanSnapshots.enabled && stream) {
         VkImageLayout currentLayout = static_cast<VkImageLayout>(stream->getBe32());
-        vkEmulation.setColorBufferCurrentLayout(handle, currentLayout);
+        setColorBufferCurrentLayout(handle, currentLayout);
     }
-    return std::unique_ptr<ColorBufferVk>(new ColorBufferVk(vkEmulation, handle));
+    return std::unique_ptr<ColorBufferVk>(new ColorBufferVk(handle));
 }
 
 void ColorBufferVk::onSave(android::base::Stream* stream) {
-    if (!mVkEmulation.getFeatures().VulkanSnapshots.enabled) {
+    if (!getGlobalVkEmulation()->features.VulkanSnapshots.enabled) {
         return;
     }
-    stream->putBe32(static_cast<uint32_t>(mVkEmulation.getColorBufferCurrentLayout(mHandle)));
+    stream->putBe32(static_cast<uint32_t>(getColorBufferCurrentLayout(mHandle)));
 }
 
-ColorBufferVk::ColorBufferVk(VkEmulation& vkEmulation, uint32_t handle)
-    : mVkEmulation(vkEmulation), mHandle(handle) {}
+ColorBufferVk::ColorBufferVk(uint32_t handle) : mHandle(handle) {}
 
 ColorBufferVk::~ColorBufferVk() {
-    if (!mVkEmulation.teardownVkColorBuffer(mHandle)) {
+    if (!teardownVkColorBuffer(mHandle)) {
         ERR("Failed to destroy ColorBufferVk:%d", mHandle);
     }
 }
 
 bool ColorBufferVk::readToBytes(std::vector<uint8_t>* outBytes) {
-    return mVkEmulation.readColorBufferToBytes(mHandle, outBytes);
+    return readColorBufferToBytes(mHandle, outBytes);
 }
 
 bool ColorBufferVk::readToBytes(uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* outBytes,
                                 uint64_t outBytesSize) {
-    return mVkEmulation.readColorBufferToBytes(mHandle, x, y, w, h, outBytes, outBytesSize);
+    return readColorBufferToBytes(mHandle, x, y, w, h, outBytes, outBytesSize);
 }
 
 bool ColorBufferVk::updateFromBytes(const std::vector<uint8_t>& bytes) {
-    return mVkEmulation.updateColorBufferFromBytes(mHandle, bytes);
+    return updateColorBufferFromBytes(mHandle, bytes);
 }
 
 bool ColorBufferVk::updateFromBytes(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                                     const void* bytes) {
-    return mVkEmulation.updateColorBufferFromBytes(mHandle, x, y, w, h, bytes);
+    return updateColorBufferFromBytes(mHandle, x, y, w, h, bytes);
 }
 
-std::unique_ptr<BorrowedImageInfo> ColorBufferVk::borrowForComposition(bool colorBufferIsTarget) {
-    return mVkEmulation.borrowColorBufferForComposition(mHandle, colorBufferIsTarget);
+bool ColorBufferVk::importExtMemoryHandle(void* extMemHandle, uint32_t extMemStreamHandleType) {
+    ExternalHandleInfo handleInfo = {
+        .handle = (ExternalHandleType)extMemHandle,
+        .streamHandleType = extMemStreamHandleType,
+    };
+    return importExtMemoryHandleToVkColorBuffer(mHandle, handleInfo);
 }
 
-std::unique_ptr<BorrowedImageInfo> ColorBufferVk::borrowForDisplay() {
-    return mVkEmulation.borrowColorBufferForDisplay(mHandle);
-}
+int ColorBufferVk::waitSync() { return waitSyncVkColorBuffer(mHandle); }
 
 std::optional<BlobDescriptorInfo> ColorBufferVk::exportBlob() {
-    auto info = mVkEmulation.exportColorBufferMemory(mHandle);
+    auto info = exportColorBufferMemory(mHandle);
     if (info) {
         return BlobDescriptorInfo{
             .descriptorInfo =

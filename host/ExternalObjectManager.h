@@ -23,7 +23,6 @@
 
 #include "aemu/base/Compiler.h"
 #include "aemu/base/ManagedDescriptor.hpp"
-#include "aemu/base/ThreadAnnotations.h"
 
 // A global mapping from opaque host memory IDs to host virtual
 // addresses/sizes.  This is so that the guest doesn't have to know the host
@@ -47,20 +46,16 @@ namespace gfxstream {
 #define MAP_CACHE_UNCACHED 0x02
 #define MAP_CACHE_WC 0x03
 
-#define STREAM_HANDLE_TYPE_MEM_OPAQUE_FD 0x1
-#define STREAM_HANDLE_TYPE_MEM_DMABUF 0x2
-#define STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32 0x3
-#define STREAM_HANDLE_TYPE_MEM_SHM 0x4
-#define STREAM_HANDLE_TYPE_MEM_ZIRCON 0x5
-
-#define STREAM_HANDLE_TYPE_SIGNAL_OPAQUE_FD 0x10
-#define STREAM_HANDLE_TYPE_SIGNAL_SYNC_FD 0x20
-#define STREAM_HANDLE_TYPE_SIGNAL_OPAQUE_WIN32 0x30
-#define STREAM_HANDLE_TYPE_SIGNAL_ZIRCON 0x40
-#define STREAM_HANDLE_TYPE_SIGNAL_EVENT_FD 0x50
-
-#define STREAM_HANDLE_TYPE_PLATFORM_SCREEN_BUFFER_QNX 0x01000000
-#define STREAM_HANDLE_TYPE_PLATFORM_EGL_NATIVE_PIXMAP 0x02000000
+#define STREAM_MEM_HANDLE_TYPE_OPAQUE_FD 0x1
+#define STREAM_MEM_HANDLE_TYPE_DMABUF 0x2
+#define STREAM_MEM_HANDLE_TYPE_OPAQUE_WIN32 0x3
+#define STREAM_MEM_HANDLE_TYPE_SHM 0x4
+#define STREAM_MEM_HANDLE_TYPE_ZIRCON 0x5
+#define STREAM_FENCE_HANDLE_TYPE_OPAQUE_FD 0x6
+#define STREAM_FENCE_HANDLE_TYPE_SYNC_FD 0x7
+#define STREAM_FENCE_HANDLE_TYPE_OPAQUE_WIN32 0x8
+#define STREAM_FENCE_HANDLE_TYPE_ZIRCON 0x9
+#define STREAM_MEM_HANDLE_TYPE_SCREEN_BUFFER_QNX 0xa
 
 typedef int64_t ExternalHandleType;
 
@@ -113,10 +108,6 @@ class ExternalObjectManager {
                                uint32_t streamHandleType);
     std::optional<SyncDescriptorInfo> removeSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId);
 
-    void addResourceExternalHandleInfo(uint32_t resHandle,
-                                       const ExternalHandleInfo& externalHandleInfo);
-    std::optional<ExternalHandleInfo> removeResourceExternalHandleInfo(uint32_t resHandle);
-
    private:
     // Only for pairs of std::hash-able types for simplicity.
     // You can of course template this struct to allow other hash functions
@@ -132,16 +123,12 @@ class ExternalObjectManager {
         }
     };
 
-    std::mutex mMutex;
-    std::unordered_map<std::pair<uint32_t, uint64_t>, HostMemInfo, pair_hash> mHostMemInfos
-        GUARDED_BY(mMutex);
+    std::mutex mLock;
+    std::unordered_map<std::pair<uint32_t, uint64_t>, HostMemInfo, pair_hash> mHostMemInfos;
     std::unordered_map<std::pair<uint32_t, uint64_t>, BlobDescriptorInfo, pair_hash>
-        mBlobDescriptorInfos GUARDED_BY(mMutex);
+        mBlobDescriptorInfos;
     std::unordered_map<std::pair<uint32_t, uint64_t>, SyncDescriptorInfo, pair_hash>
-        mSyncDescriptorInfos GUARDED_BY(mMutex);
-    std::unordered_map<uint32_t, ExternalHandleInfo> mResourceExternalHandleInfos
-        GUARDED_BY(mMutex);
-
+        mSyncDescriptorInfos;
     DISALLOW_COPY_ASSIGN_AND_MOVE(ExternalObjectManager);
 };
 

@@ -16,6 +16,24 @@
       "message": "Please can I get +2 from someone.",
       "revId": "a72d0fd03bce5603861a0585447937318ba97b06",
       "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "c5b2ddec_f82289ab",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 2
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 3834500
+      },
+      "writtenOn": "2025-04-11T09:08:02Z",
+      "side": 1,
+      "message": "I am not sure if anyone on the reviewer list can +2 this, all, including me shown as \u0027Can vote -1/+1\u0027.",
+      "parentUuid": "cd486d48_61fe4e98",
+      "revId": "a72d0fd03bce5603861a0585447937318ba97b06",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
     }
   ]
 }

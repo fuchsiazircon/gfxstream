@@ -1,0 +1,100 @@
+{
+  "comments": [
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "382c659d_1cafaaba",
+        "filename": "guest/BUILD.gn",
+        "patchSetId": 2
+      },
+      "lineNbr": 141,
+      "author": {
+        "id": 5011
+      },
+      "writtenOn": "2025-07-30T17:10:52Z",
+      "side": 1,
+      "message": "This does not add any runtime library dependencies, correct?",
+      "range": {
+        "startLine": 141,
+        "startChar": 26,
+        "endLine": 141,
+        "endChar": 29
+      },
+      "fixSuggestions": [
+        {
+          "fixId": "f9c01f6a_0890d57a",
+          "description": "prompt_to_edit API",
+          "replacements": [
+            {
+              "path": "guest/BUILD.gn",
+              "range": {
+                "startLine": 135,
+                "startChar": 0,
+                "endLine": 135,
+                "endChar": 0
+              },
+              "replacement": "    \"//zircon/system/ulib/fbl\",\n"
+            },
+            {
+              "path": "guest/BUILD.gn",
+              "range": {
+                "startLine": 141,
+                "startChar": 0,
+                "endLine": 142,
+                "endChar": 0
+              },
+              "replacement": ""
+            }
+          ]
+        }
+      ],
+      "revId": "aa1d7fbc333d6a8bea6506f82a2bd028e69f443f",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "59b835e8_152fa56b",
+        "filename": "guest/vulkan/gfxstream_vk_fuchsia.cpp",
+        "patchSetId": 2
+      },
+      "lineNbr": 7,
+      "author": {
+        "id": 5011
+      },
+      "writtenOn": "2025-07-30T17:10:52Z",
+      "side": 1,
+      "message": "Not \u003clib/fbl/...\u003e ?",
+      "fixSuggestions": [
+        {
+          "fixId": "c4ffdb32_45bbecfb",
+          "description": "prompt_to_edit API",
+          "replacements": [
+            {
+              "path": "guest/vulkan/gfxstream_vk_fuchsia.cpp",
+              "range": {
+                "startLine": 7,
+                "startChar": 0,
+                "endLine": 8,
+                "endChar": 0
+              },
+              "replacement": ""
+            },
+            {
+              "path": "guest/vulkan/gfxstream_vk_fuchsia.cpp",
+              "range": {
+                "startLine": 9,
+                "startChar": 0,
+                "endLine": 9,
+                "endChar": 0
+              },
+              "replacement": "#include \u003clib/fbl/no_destructor.h\u003e\n"
+            }
+          ]
+        }
+      ],
+      "revId": "aa1d7fbc333d6a8bea6506f82a2bd028e69f443f",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    }
+  ]
+}

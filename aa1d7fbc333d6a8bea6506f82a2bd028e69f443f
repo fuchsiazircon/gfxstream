@@ -52,6 +52,30 @@
       "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
     },
     {
+      "unresolved": false,
+      "key": {
+        "uuid": "c918c599_5756f6f0",
+        "filename": "guest/BUILD.gn",
+        "patchSetId": 2
+      },
+      "lineNbr": 141,
+      "author": {
+        "id": 47319
+      },
+      "writtenOn": "2025-07-31T01:13:04Z",
+      "side": 1,
+      "message": "You mean does it dynamically link to anything? No, I don\u0027t believe so.",
+      "parentUuid": "382c659d_1cafaaba",
+      "range": {
+        "startLine": 141,
+        "startChar": 26,
+        "endLine": 141,
+        "endChar": 29
+      },
+      "revId": "aa1d7fbc333d6a8bea6506f82a2bd028e69f443f",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    },
+    {
       "unresolved": true,
       "key": {
         "uuid": "59b835e8_152fa56b",
@@ -93,6 +117,24 @@
           ]
         }
       ],
+      "revId": "aa1d7fbc333d6a8bea6506f82a2bd028e69f443f",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "ea23405e_c9f9f7ac",
+        "filename": "guest/vulkan/gfxstream_vk_fuchsia.cpp",
+        "patchSetId": 2
+      },
+      "lineNbr": 7,
+      "author": {
+        "id": 47319
+      },
+      "writtenOn": "2025-07-31T01:13:04Z",
+      "side": 1,
+      "message": "No, I don\u0027t think so.",
+      "parentUuid": "59b835e8_152fa56b",
       "revId": "aa1d7fbc333d6a8bea6506f82a2bd028e69f443f",
       "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
     }

@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "968ae2dc_d2bb2e41",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 3
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 20530
+      },
+      "writtenOn": "2025-08-02T02:08:00Z",
+      "side": 1,
+      "message": "FYI, this is a cherry-pick (with some minor merging, mostly ALOGE to mesa_loge) of a previously-reviewed change.\n\nCQ is green with this CL patched in as verified in I75de91b17f6dcf1957ad1882b2e5b748f40293b4.",
+      "revId": "076566eb431476f66819ba57fa5ae4d1d0c35efb",
+      "serverId": "ccdefb6c-23ea-33ff-848c-339fc6ca2269"
+    }
+  ]
+}
